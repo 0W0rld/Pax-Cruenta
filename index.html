@@ -2259,53 +2259,81 @@
     const n = nations[div.owner];
     if (!n || n.enemies.size === 0) return -1;
 
+    // 1. Пытаемся найти соседнюю вражескую провинцию (как в старом коде)
     const frontSlots = [];
     const step = Math.max(1, Math.floor(provCount / 3600));
     for (let i = 0; i < provCount; i += step) {
-      if (provArea[i] === 0 || provOwner[i] !== div.owner) continue;
-      const s = provAdjOffset[i], e = provAdjOffset[i + 1];
-      for (let k = s; k < e; k++) {
-        const nb = provAdjList[k];
-        if (n.enemies.has(provOwner[nb])) {
-          frontSlots.push({ ownProv: i, enemyProv: nb, x: provCx[i], y: provCy[i] });
-          break;
+        if (provArea[i] === 0 || provOwner[i] !== div.owner) continue;
+        const s = provAdjOffset[i], e = provAdjOffset[i + 1];
+        for (let k = s; k < e; k++) {
+            const nb = provAdjList[k];
+            if (n.enemies.has(provOwner[nb])) {
+                frontSlots.push({ ownProv: i, enemyProv: nb, x: provCx[i], y: provCy[i] });
+                break;
+            }
         }
-      }
     }
 
     if (frontSlots.length > 0) {
-      frontSlots.sort((a, b) => (a.x + a.y * 0.5) - (b.x + b.y * 0.5));
-      const total = frontSlots.length;
-      const slotIdx = Math.floor(((div.anchorIndex ?? divIndex) * total) / Math.max(1, myDivCount));
-      let chosen = clamp(slotIdx, 0, total - 1);
+        frontSlots.sort((a, b) => (a.x + a.y * 0.5) - (b.x + b.y * 0.5));
+        const total = frontSlots.length;
+        const slotIdx = Math.floor(((div.anchorIndex ?? divIndex) * total) / Math.max(1, myDivCount));
+        let chosen = clamp(slotIdx, 0, total - 1);
 
-      if (n.tactic === 'center_push' && divIndex < Math.ceil(myDivCount * 0.6)) {
-        const cStart = Math.floor(total * 0.3);
-        const cEnd = Math.max(cStart + 1, Math.ceil(total * 0.7));
-        chosen = cStart + (divIndex % (cEnd - cStart));
-      }
+        if (n.tactic === 'center_push' && divIndex < Math.ceil(myDivCount * 0.6)) {
+            const cStart = Math.floor(total * 0.3);
+            const cEnd = Math.max(cStart + 1, Math.ceil(total * 0.7));
+            chosen = cStart + (divIndex % (cEnd - cStart));
+        }
 
-      const slot = frontSlots[clamp(chosen, 0, total - 1)];
-      const pullX = slot.x - div.x;
-      const pullY = slot.y - div.y;
-      const pullDist = Math.hypot(pullX, pullY);
-      if (pullDist > 16) {
-        div.x += (pullX / pullDist) * 4.5;
-        div.y += (pullY / pullDist) * 4.5;
-      }
-      return slot.enemyProv;
+        const slot = frontSlots[clamp(chosen, 0, total - 1)];
+        // Подтягиваем дивизию к слоту фронта
+        const pullX = slot.x - div.x;
+        const pullY = slot.y - div.y;
+        const pullDist = Math.hypot(pullX, pullY);
+        if (pullDist > 16) {
+            div.x += (pullX / pullDist) * 4.5;
+            div.y += (pullY / pullDist) * 4.5;
+        }
+        return slot.enemyProv;
     }
 
-    // Fallback to nearest enemy province if no adjacent land border
+    // 2. Если соседних врагов нет — ищем БЛИЖАЙШУЮ вражескую провинцию (продавливание вглубь)
     let bestProv = -1, bestD = Infinity;
-    for (let i = 0; i < provCount; i += Math.max(1, Math.floor(provCount / 1800))) {
-      if (provArea[i] > 0 && n.enemies.has(provOwner[i])) {
-        const d = (provCx[i] - div.x) ** 2 + (provCy[i] - div.y) ** 2;
-        if (d < bestD) { bestD = d; bestProv = i; }
-      }
+    const searchRadius = 250; // радиус поиска в пикселях
+    const minX = clamp(Math.floor(div.x - searchRadius), 0, GRID_W - 1);
+    const maxX = clamp(Math.ceil(div.x + searchRadius), 0, GRID_W - 1);
+    const minY = clamp(Math.floor(div.y - searchRadius), 0, GRID_H - 1);
+    const maxY = clamp(Math.ceil(div.y + searchRadius), 0, GRID_H - 1);
+
+    for (let y = minY; y <= maxY; y += 2) {
+        const row = y * GRID_W;
+        for (let x = minX; x <= maxX; x += 2) {
+            const pid = cellProvId[row + x];
+            if (pid < 0) continue;
+            const owner = provOwner[pid];
+            if (owner < 0 || !n.enemies.has(owner)) continue;
+
+            const d = (provCx[pid] - div.x) ** 2 + (provCy[pid] - div.y) ** 2;
+            if (d < bestD) { bestD = d; bestProv = pid; }
+        }
     }
+
+    if (bestProv >= 0) {
+        // Если нашли цель в радиусе, но она далеко — начинаем двигаться к ней
+        const tx = provCx[bestProv];
+        const ty = provCy[bestProv];
+        const pullX = tx - div.x;
+        const pullY = ty - div.y;
+        const pullDist = Math.hypot(pullX, pullY);
+        if (pullDist > 4) {
+            div.x += (pullX / pullDist) * 3.5;
+            div.y += (pullY / pullDist) * 3.5;
+        }
+    }
+
     return bestProv;
-  }
+}
 
   function advanceDivisionToward(div, targetProv) {
     const n = nations[div.owner];
