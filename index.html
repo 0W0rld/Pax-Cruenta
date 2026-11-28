@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -2158,3 +2158,2073 @@
               break;
             }
           }
+        }
+      }
+
+      aggregateCellsToProvinces(cellOwner);
+
+      const rawCitiesGeo = activeMapType === 'world' ? WORLD_CITIES_GEO : EUROPE_CITIES_GEO;
+      let activeNationCount = 0;
+
+      for (let nId = 0; nId < nations.length; nId++) {
+        const n = nations[nId];
+        const acc = nationAccum[nId];
+        if (acc.count > 0) { n.u = acc.sumU / acc.count; n.v = acc.sumV / acc.count; }
+        assignCapitalForNation(n, rawCitiesGeo);
+
+        let ownedCount = 0;
+        for (let p = 0; p < provCount; p++) if (provOwner[p] === nId) ownedCount++;
+        n.provCount = ownedCount;
+        if (ownedCount > 0) {
+          activeNationCount++;
+          const estArmy = clamp(Math.round(ownedCount * 0.52 + acc.count * 0.004), 25, 880);
+          n.armyK = estArmy;
+          n.gdp = 220 + estArmy * 1.15;
+          n.manpowerK = Math.round(estArmy * 2.4);
+          n.gold = 350 + estArmy * 2;
+        } else {
+          n.alive = false;
+        }
+      }
+
+      if (activeNationCount === 0) {
+        showToast('GeoJSON unavailable, using simplified fallback');
+        await initFallbackFromBoxes(year);
+        return;
+      }
+
+      recalcNationStats();
+      rebuildArmyDivisionsAndFronts();
+      polDirty = true;
+      updateAllUI();
+    } catch (err) {
+      console.error('[GeoJSON] Failed to initialize nations from GeoJSON:', err);
+      showToast('GeoJSON unavailable, using simplified fallback');
+      await initFallbackFromBoxes(year);
+    }
+  }
+
+  function getHiddenCombatTier(n) {
+    if (!n || !n.alive) return 1;
+    const rMult = n.readiness === 'total' ? 1.35 : (n.readiness === 'demil' ? 0.62 : 1.0);
+    const econFactor = Math.sqrt(Math.max(10, n.gdp)) * 12;
+    const score = (n.armyK * 0.78 + econFactor) * rMult;
+    if (score >= 950) return 6;
+    if (score >= 680) return 5;
+    if (score >= 470) return 4;
+    if (score >= 290) return 3;
+    if (score >= 150) return 2;
+    return 1;
+  }
+
+  async function startNewCampaign() {
+    document.getElementById('mainMenu').classList.add('hidden');
+    const loader = document.getElementById('loadingOverlay');
+    const loadTitle = document.getElementById('loadingTitle');
+    const loadSub = document.getElementById('loadingSub');
+    loader.style.display = 'flex';
+    loadTitle.textContent = 'Generating Historical Borders...';
+    loadSub.textContent = `Preparing ${currentEra} theater & micro-province mesh...`;
+
+    isRunning = false;
+    simTick = 0;
+    worldWarTriggered = false;
+    totalGlobalCasualtiesK = 0;
+    divisions = [];
+    frontlineGroups = [];
+    activeAttacks = [];
+    warPreOwners.clear();
+    selectedNationId = -1;
+    selectedDivId = -1;
+    clearPendingDiploAction();
+    document.getElementById('inspectorPanel').classList.remove('visible');
+
+    await new Promise(r => setTimeout(r, 30));
+
+    generateFallbackSatellite(activeMapType);
+    buildMicroProvinceMesh(targetProvDensity);
+    rebuildCitiesMesh();
+
+    await initNationsFromGeoJSON(currentEra);
+
+    if (gameMode === 'player') {
+      const aliveList = nations.filter(n => n.alive);
+      playerNationId = aliveList.find(n => {
+        const low = n.name.toLowerCase();
+        return low.includes('germany') || low.includes('prussia') || low.includes('united states');
+      })?.id ?? (aliveList[0]?.id ?? -1);
+    } else {
+      playerNationId = -1;
+    }
+
+    resetCamera();
+    polDirty = true;
+    saveAutoState(true);
+    updateAllUI();
+    loader.style.display = 'none';
+    addNews(`Campaign started (${currentEra}) • ${provCount.toLocaleString()} micro-provinces`);
+  }
+
+  function recalcNationStats() {
+    const sumX = new Float64Array(nations.length);
+    const sumY = new Float64Array(nations.length);
+    const counts = new Int32Array(nations.length);
+
+    for (let i = 0; i < provCount; i++) {
+      if (provArea[i] === 0) continue;
+      const o = provOwner[i];
+      if (o >= 0 && o < nations.length) {
+        sumX[o] += provCx[i];
+        sumY[o] += provCy[i];
+        counts[o]++;
+      }
+    }
+
+    const majorWhitelist = [
+      'russia', 'russian empire', 'soviet', 'ussr',
+      'germany', 'german empire', 'prussia',
+      'france', 'french',
+      'united kingdom', 'britain', 'british',
+      'austria-hungary', 'austrian empire',
+      'ottoman', 'turkey',
+      'italy', 'italian',
+      'united states', 'china', 'japan'
+    ];
+
+    for (let nId = 0; nId < nations.length; nId++) {
+      const n = nations[nId];
+      n.provCount = counts[nId];
+      if (counts[nId] === 0) {
+        n.alive = false;
+        n.isMajor = false;
+        n.enemies.clear();
+        n.allies.clear();
+      } else {
+        n.alive = true;
+        const lowName = n.name.toLowerCase();
+        // Exclude small modern Austria/Croatia/Slovenia/Norway unless it is Austrian Empire / Austria-Hungary or huge expansion
+        const isSmallModern = (lowName === 'austria' || lowName === 'croatia' || lowName === 'slovenia' || lowName === 'norway' || lowName === 'sweden' || lowName === 'finland');
+        const isHistoricalMajor = majorWhitelist.some(k => lowName.includes(k)) && !isSmallModern;
+        const terrShare = provCount > 0 ? (n.provCount / provCount) : 0;
+        const hasHugeEmpire = (terrShare >= 0.068 && n.armyK >= 340 && n.gdp >= 480);
+        n.isMajor = (isHistoricalMajor && terrShare >= 0.032 && n.armyK >= 220) || hasHugeEmpire;
+        n.labelX = sumX[nId] / counts[nId];
+        n.labelY = sumY[nId] / counts[nId];
+        if (n.capitalProvId < 0 || provOwner[n.capitalProvId] !== nId) {
+          n.capitalProvId = findNearestOwnedProv(nId, n.labelX, n.labelY);
+        }
+      }
+    }
+
+    for (const n of nations) {
+      for (const eId of Array.from(n.enemies)) if (!nations[eId]?.alive) n.enemies.delete(eId);
+      for (const aId of Array.from(n.allies)) if (!nations[aId]?.alive) n.allies.delete(aId);
+    }
+  }
+
+  function rebuildArmyDivisionsAndFronts() {
+    divisions = [];
+    let divId = 1;
+
+    for (let nId = 0; nId < nations.length; nId++) {
+      const n = nations[nId];
+      if (!n.alive || n.provCount === 0) continue;
+
+      const owned = [];
+      const cityProvs = [];
+      for (let i = 0; i < provCount; i++) {
+        if (provArea[i] > 0 && provOwner[i] === nId) {
+          owned.push(i);
+          if (provCity[i] >= 0) cityProvs.push(i);
+        }
+      }
+      if (owned.length === 0) continue;
+
+      const targetDivs = clamp(Math.round(n.armyK / 22), 3, 64);
+      const perDivK = Math.max(25, Math.round(n.armyK / targetDivs));
+      const step = Math.max(1, Math.floor(owned.length / targetDivs));
+
+      for (let d = 0; d < targetDivs; d++) {
+        const isReserve = (d % 4 === 3);
+        let pid = -1;
+        if (d === 0 && n.capitalProvId >= 0 && provOwner[n.capitalProvId] === nId) pid = n.capitalProvId;
+        else if (isReserve && cityProvs.length > 0) pid = cityProvs[d % cityProvs.length];
+        else pid = owned[Math.min(owned.length - 1, d * step)];
+
+        divisions.push({
+          id: divId++,
+          owner: nId,
+          provId: pid,
+          x: provCx[pid],
+          y: provCy[pid],
+          renderX: provCx[pid],
+          renderY: provCy[pid],
+          pulsePhase: Math.random() * Math.PI * 2,
+          troopsK: perDivK,
+          anchorIndex: d,
+          stuckTicks: 0,
+          role: isReserve ? 'reserve' : 'front',
+          name: isReserve ? `${d + 1}th Reserve Corps` : `${d + 1}st Division`
+        });
+      }
+    }
+    rebuildFrontlineClusters();
+  }
+
+  function isDivisionEncircled(div) {
+    const n = nations[div.owner];
+    if (!n || n.capitalProvId < 0) return true;
+    if (provOwner[div.provId] !== div.owner) return true;
+
+    const capX = provCx[n.capitalProvId];
+    const capY = provCy[n.capitalProvId];
+    const steps = 6;
+    let enemyBlocks = 0;
+    for (let s = 1; s < steps; s++) {
+      const t = s / steps;
+      const sx = clamp(Math.round(lerp(div.x, capX, t)), 0, GRID_W - 1);
+      const sy = clamp(Math.round(lerp(div.y, capY, t)), 0, GRID_H - 1);
+      const cell = sy * GRID_W + sx;
+      if (!landMask[cell]) continue;
+      const pid = cellProvId[cell];
+      if (pid >= 0) {
+        const o = provOwner[pid];
+        if (o >= 0 && o !== div.owner && !n.allies.has(o)) enemyBlocks++;
+      }
+    }
+    return enemyBlocks >= 2;
+  }
+
+  function rebuildFrontlineClusters() {
+    frontlineGroups = [];
+    const totalByNation = new Float64Array(nations.length);
+    for (const d of divisions) {
+      if (nations[d.owner]?.alive) totalByNation[d.owner] += d.troopsK;
+    }
+    for (const n of nations) n.armyK = Math.round(totalByNation[n.id]);
+
+    for (let nId = 0; nId < nations.length; nId++) {
+      const n = nations[nId];
+      if (!n.alive || n.enemies.size === 0) continue;
+
+      for (const eId of n.enemies) {
+        const en = nations[eId];
+        if (!en || !en.alive) continue;
+
+        const frontDivs = [];
+        for (const d of divisions) {
+          if (d.owner !== nId) continue;
+          const distEn = Math.hypot(d.x - en.labelX, d.y - en.labelY);
+          const distOwn = Math.hypot(d.x - n.labelX, d.y - n.labelY);
+          if (distEn < distOwn * 1.65) frontDivs.push(d);
+        }
+        if (frontDivs.length === 0) continue;
+
+        let fx = 0, fy = 0, troops = 0;
+        for (const d of frontDivs) { fx += d.x; fy += d.y; troops += d.troopsK; }
+        fx /= frontDivs.length;
+        fy /= frontDivs.length;
+
+        const angle = clamp(Math.atan2(en.labelY - fy, en.labelX - fx) + Math.PI * 0.5, -0.85, 0.85);
+        const arrows = [];
+        for (let i = 0; i < Math.min(4, frontDivs.length); i++) {
+          const d = frontDivs[Math.floor((i * frontDivs.length) / Math.min(4, frontDivs.length))];
+          const target = findNearestEnemyBorderProv(nId, eId, d.x, d.y);
+          if (target >= 0) {
+            const tx = provCx[target], ty = provCy[target];
+            const dx = tx - d.x, dy = ty - d.y;
+            const len = Math.hypot(dx, dy);
+            if (len > 3 && len < 65) {
+              arrows.push({
+                x1: d.x, y1: d.y,
+                cx: (d.x + tx) * 0.5 - dy * 0.14,
+                cy: (d.y + ty) * 0.5 + dx * 0.14,
+                x2: tx, y2: ty
+              });
+            }
+          }
+        }
+
+        frontlineGroups.push({ owner: nId, enemy: eId, x: fx, y: fy, angle, troopsK: troops, arrows });
+      }
+    }
+  }
+
+  // Builds a linearly ordered array of border slots (without circular angle wraparound that caused divisions to orbit in circles)
+  function buildOrderedFrontSlotsForNation(nId) {
+    const n = nations[nId];
+    if (!n || !n.alive || n.enemies.size === 0) return [];
+
+    const rawSlots = [];
+    const stride = provCount > 250000 ? 4 : (provCount > 120000 ? 3 : 2);
+    for (let i = 0; i < provCount; i += stride) {
+      if (provArea[i] === 0 || provOwner[i] !== nId) continue;
+      const s = provAdjOffset[i], e = provAdjOffset[i + 1];
+      for (let k = s; k < e; k++) {
+        const nb = provAdjList[k];
+        if (n.enemies.has(provOwner[nb])) {
+          rawSlots.push({ ownProv: i, enemyProv: nb, x: provCx[i], y: provCy[i] });
+          break;
+        }
+      }
+    }
+
+    if (rawSlots.length <= 1) return rawSlots;
+
+    // Sort along the dominant linear axis of the front (horizontal vs vertical span) so indices never wrap in a circle
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < rawSlots.length; i++) {
+      const s = rawSlots[i];
+      if (s.x < minX) minX = s.x;
+      if (s.x > maxX) maxX = s.x;
+      if (s.y < minY) minY = s.y;
+      if (s.y > maxY) maxY = s.y;
+    }
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    if (spanX >= spanY) {
+      rawSlots.sort((a, b) => (a.x - b.x) || (a.y - b.y));
+    } else {
+      rawSlots.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+    }
+    return rawSlots;
+  }
+
+  function findNearestEnemyBorderProv(ownerId, enemyId, x, y) {
+    let best = -1, bestD = Infinity;
+    const step = Math.max(1, Math.floor(provCount / 4500));
+    for (let i = 0; i < provCount; i += step) {
+      if (provArea[i] === 0 || provOwner[i] !== enemyId) continue;
+      const d = (provCx[i] - x) ** 2 + (provCy[i] - y) ** 2;
+      if (d < bestD) { bestD = d; best = i; }
+    }
+    return best;
+  }
+
+  function warKey(a, b) { return a < b ? `${a}_${b}` : `${b}_${a}`; }
+
+  function showNewspaper(headline, body, tag = 'DISPATCH', autoOpen = true) {
+    const dateStr = document.getElementById('dateDisplay').textContent || `${currentEra}`;
+    lastNewspaper = { headline, body, tag, date: dateStr };
+    document.getElementById('paperHeadline').textContent = headline;
+    document.getElementById('paperBody').textContent = body;
+    document.getElementById('paperTag').textContent = tag;
+    document.getElementById('paperDate').textContent = dateStr.toUpperCase();
+    if (autoOpen) document.getElementById('newspaperModal').classList.add('open');
+    addNews(`📰 ${headline}`);
+  }
+
+  function beginDiploTargetSelection(type, initiatorId = -1) {
+    pendingDiploAction = { type, initiatorId };
+    mainCanvas.classList.add('target-cursor');
+    const banner = document.getElementById('diploPromptBanner');
+    const textEl = document.getElementById('diploPromptText');
+    banner.classList.add('visible');
+
+    if (initiatorId < 0 || !nations[initiatorId]?.alive) {
+      textEl.textContent = type === 'war'
+        ? '⚔ Шаг 1/2: Нажмите на страну, которая объявит войну'
+        : '🤝 Шаг 1/2: Нажмите на страну, которая предложит альянс';
+    } else {
+      const name = nations[initiatorId].name;
+      textEl.textContent = type === 'war'
+        ? `⚔ ${name} объявляет войну — нажмите на страну-цель!`
+        : `🤝 ${name} создаёт альянс — нажмите на страну-союзника!`;
+    }
+  }
+
+  function clearPendingDiploAction() {
+    pendingDiploAction = null;
+    mainCanvas.classList.remove('target-cursor');
+    document.getElementById('diploPromptBanner').classList.remove('visible');
+  }
+
+  // Immediately snaps divisions along the new frontline on war declaration so they form a clean line right away
+  function snapDivisionsToFrontlineOnWar(nId) {
+    const slots = buildOrderedFrontSlotsForNation(nId);
+    if (slots.length === 0) return;
+    const myDivs = divisions.filter(d => d.owner === nId);
+    if (myDivs.length === 0) return;
+
+    myDivs.sort((a, b) => (a.anchorIndex ?? a.id) - (b.anchorIndex ?? b.id));
+    for (let i = 0; i < myDivs.length; i++) {
+      const slotIdx = Math.floor(((i + 0.5) * slots.length) / myDivs.length);
+      const slot = slots[clamp(slotIdx, 0, slots.length - 1)];
+      myDivs[i].anchorIndex = i;
+      myDivs[i].provId = slot.ownProv;
+      myDivs[i].x = slot.x;
+      myDivs[i].y = slot.y;
+      myDivs[i].stuckTicks = 0;
+    }
+  }
+
+  function declareWar(aId, bId) {
+    if (aId === bId || aId < 0 || bId < 0) return;
+    const a = nations[aId], b = nations[bId];
+    if (!a || !b || !a.alive || !b.alive || a.enemies.has(bId)) return;
+
+    const sideA = [a];
+    const sideB = [b];
+    for (const n of nations) {
+      if (!n.alive) continue;
+      if (n.overlordId === aId || a.allies.has(n.id)) sideA.push(n);
+      if (n.overlordId === bId || b.allies.has(n.id)) sideB.push(n);
+    }
+
+    for (const x of sideA) {
+      for (const y of sideB) {
+        if (x.id === y.id) continue;
+        x.allies.delete(y.id); y.allies.delete(x.id);
+        x.enemies.add(y.id); y.enemies.add(x.id);
+      }
+    }
+
+    const key = warKey(aId, bId);
+    if (!warPreOwners.has(key)) {
+      const snap = new Int16Array(provCount);
+      for (let i = 0; i < provCount; i++) {
+        snap[i] = (provOwner[i] === aId || provOwner[i] === bId) ? provOwner[i] : -1;
+      }
+      warPreOwners.set(key, snap);
+    }
+
+    if (a.isMajor) {
+      showNewspaper(
+        `${a.name} НАПАЛ НА ${b.name}!`,
+        `Великая держава ${a.name} объявила войну ${b.name}. Войска перешли границу на всём протяжении фронта.`,
+        'MAJOR AGGRESSION',
+        autoShowNewspapers
+      );
+    } else if (b.isMajor) {
+      showNewspaper(
+        `${b.name} ПОДВЕРГСЯ АТАКЕ ${a.name}!`,
+        `Вооружённые силы ${a.name} начали наступление против великой державы ${b.name}.`,
+        'MAJOR UNDER ATTACK',
+        autoShowNewspapers
+      );
+    } else {
+      addNews(`⚔ ${a.name} declared war on ${b.name}!`);
+    }
+    showToast(`⚔ ${a.name} объявила войну ${b.name}!`);
+
+    if (!worldWarTriggered) {
+      const majorsA = sideA.filter(x => x.isMajor);
+      const majorsB = sideB.filter(y => y.isMajor);
+      if (majorsA.length >= 2 && majorsB.length >= 2) {
+        worldWarTriggered = true;
+        showNewspaper(
+          `РАЗГОРЕЛАСЬ МИРОВАЯ ВОЙНА: АЛЬЯНС ${a.name} НАПАЛ НА АЛЬЯНС ${b.name}!`,
+          `Коалиция великих держав (${majorsA.map(m => m.name).join(', ')}) вступила в полномасштабную войну против блока (${majorsB.map(m => m.name).join(', ')}).`,
+          'WORLD WAR',
+          true
+        );
+      }
+    }
+
+    for (const x of sideA) snapDivisionsToFrontlineOnWar(x.id);
+    for (const y of sideB) snapDivisionsToFrontlineOnWar(y.id);
+    rebuildFrontlineClusters();
+  }
+
+  function formAlliance(aId, bId) {
+    if (aId === bId || aId < 0 || bId < 0) return;
+    const a = nations[aId], b = nations[bId];
+    if (!a || !b || !a.alive || !b.alive) return;
+    if (a.enemies.has(bId)) { showToast('Сначала заключите мир между этими странами!'); return; }
+    a.allies.add(bId);
+    b.allies.add(aId);
+    addNews(`🤝 ${a.name} & ${b.name} formed an alliance`);
+    showToast(`🤝 ${a.name} и ${b.name} заключили альянс!`);
+  }
+
+  function makePuppet(overlordId, subjectId) {
+    if (overlordId === subjectId || overlordId < 0 || subjectId < 0) return;
+    const lord = nations[overlordId], subj = nations[subjectId];
+    if (!lord || !subj || !lord.alive || !subj.alive) return;
+    subj.overlordId = overlordId;
+    subj.enemies.delete(overlordId);
+    lord.enemies.delete(subjectId);
+    for (const eId of lord.enemies) { subj.enemies.add(eId); nations[eId]?.enemies.add(subjectId); }
+    addNews(`🎭 ${subj.name} стала марионеткой ${lord.name}`);
+    showToast(`🎭 ${subj.name} теперь марионетка ${lord.name}`);
+    updateInspector();
+  }
+
+  function makePeace(aId, bId) {
+    const a = nations[aId], b = nations[bId];
+    if (!a || !b || !a.enemies.has(bId)) return;
+
+    a.enemies.delete(bId);
+    b.enemies.delete(aId);
+    if (a.enemies.size === 0) a.currentWarLossesK = 0;
+    if (b.enemies.size === 0) b.currentWarLossesK = 0;
+
+    const key = warKey(aId, bId);
+    const snap = warPreOwners.get(key);
+    if (snap) {
+      for (let i = 0; i < provCount; i++) {
+        if (provArea[i] === 0) continue;
+        const cur = provOwner[i];
+        if (cur !== aId && cur !== bId) continue;
+        let hasFriendlyNeighbor = false;
+        const s = provAdjOffset[i], e = provAdjOffset[i + 1];
+        for (let k = s; k < e; k++) {
+          if (provOwner[provAdjList[k]] === cur) { hasFriendlyNeighbor = true; break; }
+        }
+        if (!hasFriendlyNeighbor && snap[i] >= 0) provOwner[i] = snap[i];
+      }
+      warPreOwners.delete(key);
+    }
+
+    recalcNationStats();
+    rebuildFrontlineClusters();
+    polDirty = true;
+    addNews(`🕊 Peace treaty signed between ${a.name} and ${b.name}`);
+  }
+
+  function handleCapitulation(loserId, winnerId) {
+    const loser = nations[loserId];
+    const winner = nations[winnerId];
+    if (!loser || !winner) return;
+
+    for (let i = 0; i < provCount; i++) {
+      if (provOwner[i] === loserId) provOwner[i] = winnerId;
+    }
+    divisions = divisions.filter(d => d.owner !== loserId);
+    loser.alive = false;
+    loser.enemies.clear();
+    loser.allies.clear();
+    winner.enemies.delete(loserId);
+
+    for (const n of nations) {
+      n.enemies.delete(loserId);
+      n.allies.delete(loserId);
+    }
+
+    recalcNationStats();
+    rebuildFrontlineClusters();
+    polDirty = true;
+    addNews(`🏳 ${loser.name} capitulated to ${winner.name}!`);
+  }
+
+  function captureCircleAround(provId, newOwnerId, radiusPx) {
+    const cx = provCx[provId];
+    const cy = provCy[provId];
+    const r2 = radiusPx * radiusPx;
+    const minX = clamp(Math.floor(cx - radiusPx), 0, GRID_W - 1);
+    const maxX = clamp(Math.ceil(cx + radiusPx), 0, GRID_W - 1);
+    const minY = clamp(Math.floor(cy - radiusPx), 0, GRID_H - 1);
+    const maxY = clamp(Math.ceil(cy + radiusPx), 0, GRID_H - 1);
+
+    const touchedCapitals = new Set();
+    const attacker = nations[newOwnerId];
+    const capturedSet = new Set();
+
+    if (provId >= 0 && provId < provCount) {
+      const directPrev = provOwner[provId];
+      if (directPrev !== newOwnerId && (directPrev < 0 || !attacker || attacker.enemies.has(directPrev))) {
+        provOwner[provId] = newOwnerId;
+        capturedSet.add(provId);
+        if (directPrev >= 0 && nations[directPrev]?.capitalProvId === provId) {
+          touchedCapitals.add(directPrev);
+        }
+      }
+    }
+
+    for (let y = minY; y <= maxY; y++) {
+      const row = y * GRID_W;
+      for (let x = minX; x <= maxX; x++) {
+        if ((x - cx) ** 2 + (y - cy) ** 2 > r2) continue;
+        const pid = cellProvId[row + x];
+        if (pid < 0 || capturedSet.has(pid)) continue;
+        const prevOwner = provOwner[pid];
+        if (prevOwner === newOwnerId) continue;
+        if (prevOwner >= 0 && attacker && !attacker.enemies.has(prevOwner)) continue;
+
+        let hasFriendlyBorder = false;
+        const s = provAdjOffset[pid], e = provAdjOffset[pid + 1];
+        for (let k = s; k < e; k++) {
+          const nbO = provOwner[provAdjList[k]];
+          if (nbO === newOwnerId || attacker?.allies.has(nbO)) { hasFriendlyBorder = true; break; }
+        }
+        if (!hasFriendlyBorder) continue;
+
+        provOwner[pid] = newOwnerId;
+        capturedSet.add(pid);
+        if (prevOwner >= 0 && nations[prevOwner]?.capitalProvId === pid) {
+          touchedCapitals.add(prevOwner);
+        }
+      }
+    }
+
+    collapseIsolatedPockets(newOwnerId, touchedCapitals);
+    polDirty = true;
+
+    for (const victimId of touchedCapitals) {
+      const victim = nations[victimId];
+      if (!victim || !victim.alive) continue;
+      if (victim.capitalShifts < maxCapitalRelocations) {
+        victim.capitalShifts++;
+        const newCap = findNearestOwnedProv(victimId, victim.labelX, victim.labelY);
+        if (newCap >= 0) {
+          victim.capitalProvId = newCap;
+          addNews(`🏛 ${victim.name} relocated capital (${victim.capitalShifts}/${maxCapitalRelocations})`);
+        } else {
+          handleCapitulation(victimId, newOwnerId);
+        }
+      } else {
+        handleCapitulation(victimId, newOwnerId);
+      }
+    }
+  }
+
+  function collapseIsolatedPockets(captorId, touchedCapitals) {
+    const captor = nations[captorId];
+    if (!captor) return;
+
+    const visited = new Uint8Array(provCount);
+    const compQueue = new Int32Array(provCount);
+
+    for (let p = 0; p < provCount; p++) {
+      if (visited[p] || provArea[p] === 0) continue;
+      const owner = provOwner[p];
+      if (owner < 0 || !captor.enemies.has(owner)) continue;
+
+      let head = 0, tail = 0;
+      visited[p] = 1;
+      compQueue[tail++] = p;
+      let hasCapital = (nations[owner]?.capitalProvId === p);
+      let touchesNeutralOrOtherAlly = false;
+      const surroundingOwners = new Map();
+
+      while (head < tail) {
+        const cur = compQueue[head++];
+        const s = provAdjOffset[cur], e = provAdjOffset[cur + 1];
+        for (let k = s; k < e; k++) {
+          const nb = provAdjList[k];
+          if (provArea[nb] === 0) continue;
+          const nbO = provOwner[nb];
+          if (nbO === owner) {
+            if (!visited[nb]) {
+              visited[nb] = 1;
+              compQueue[tail++] = nb;
+              if (nations[owner]?.capitalProvId === nb) hasCapital = true;
+            }
+          } else if (nbO >= 0 && (nbO === captorId || captor.allies.has(nbO) || nations[owner]?.enemies.has(nbO))) {
+            surroundingOwners.set(nbO, (surroundingOwners.get(nbO) || 0) + 1);
+          } else {
+            touchesNeutralOrOtherAlly = true;
+          }
+        }
+      }
+
+      if (!hasCapital && !touchesNeutralOrOtherAlly && tail <= 95 && surroundingOwners.size > 0) {
+        let dominantSurrounder = captorId;
+        let maxEdges = -1;
+        for (const [sId, cnt] of surroundingOwners.entries()) {
+          if (cnt > maxEdges) { maxEdges = cnt; dominantSurrounder = sId; }
+        }
+        for (let i = 0; i < tail; i++) {
+          const pocketProv = compQueue[i];
+          provOwner[pocketProv] = dominantSurrounder;
+          if (nations[owner]?.capitalProvId === pocketProv) touchedCapitals.add(owner);
+        }
+      }
+    }
+  }
+
+  function pickFrontlineTargetForDivision(div, divIndex, orderedSlots, myDivIndex, myDivCount) {
+    const n = nations[div.owner];
+    if (!n || n.enemies.size === 0) return -1;
+
+    // 1. Spread ALL divisions strictly along the active frontline (no rear idle loitering!)
+    if (orderedSlots && orderedSlots.length > 0) {
+      const total = orderedSlots.length;
+      const count = Math.max(1, myDivCount);
+      let slotIdx = Math.floor(((myDivIndex + 0.5) * total) / count);
+
+      if (n.tactic === 'center_push' && count >= 4) {
+        const centerGroup = Math.ceil(count * 0.55);
+        if (myDivIndex < centerGroup) {
+          const cStart = Math.floor(total * 0.34);
+          const cEnd = Math.max(cStart + 1, Math.ceil(total * 0.66));
+          slotIdx = cStart + Math.floor(((myDivIndex + 0.5) * (cEnd - cStart)) / centerGroup);
+        } else {
+          const flankIdx = myDivIndex - centerGroup;
+          const flankCount = Math.max(1, count - centerGroup);
+          slotIdx = Math.floor(((flankIdx + 0.5) * total) / flankCount);
+        }
+      }
+
+      const sectorWidth = Math.max(1, Math.floor(total / count));
+      const localShift = ((div.stuckTicks || 0) % 3) - 1;
+      slotIdx = clamp(slotIdx + localShift * Math.max(1, Math.floor(sectorWidth * 0.35)), 0, total - 1);
+
+      const slot = orderedSlots[slotIdx];
+      const distToSector = Math.hypot(slot.x - div.x, slot.y - div.y);
+
+      // If division is behind the front (> 12px away from its border slot), rush directly to its frontline slot first!
+      if (distToSector > 12) {
+        div.isDeploying = true;
+        return slot.ownProv;
+      }
+      div.isDeploying = false;
+      return slot.enemyProv;
+    }
+
+    // 2. Check active sea crossings (invisible bridge corridors across straits like English Channel)
+    if (seaCrossings.length > 0) {
+      let bestCrossTarget = -1;
+      let bestCrossScore = Infinity;
+      for (let i = 0; i < seaCrossings.length; i++) {
+        const sc = seaCrossings[i];
+        const o1 = provOwner[sc.p1];
+        const o2 = provOwner[sc.p2];
+        let entryProv = -1, enemyProv = -1;
+        if ((o1 === div.owner || n.allies.has(o1)) && n.enemies.has(o2)) {
+          entryProv = sc.p1; enemyProv = sc.p2;
+        } else if ((o2 === div.owner || n.allies.has(o2)) && n.enemies.has(o1)) {
+          entryProv = sc.p2; enemyProv = sc.p1;
+        }
+        if (entryProv >= 0) {
+          const distToEntry = Math.hypot(provCx[entryProv] - div.x, provCy[entryProv] - div.y);
+          const goalProv = distToEntry < 24 ? enemyProv : entryProv;
+          const score = distToEntry + ((myDivIndex % 6) * 8);
+          if (score < bestCrossScore) {
+            bestCrossScore = score;
+            bestCrossTarget = goalProv;
+          }
+        }
+      }
+      if (bestCrossTarget >= 0 && bestCrossScore < 480) {
+        return bestCrossTarget;
+      }
+    }
+
+    return -1;
+  }
+
+  function applyFriendlyFrontlineSeparation() {
+    // Collision/separation between friendly divisions disabled so divisions never block or push each other
+  }
+
+  function retreatDivisionFrom(div, threatX, threatY) {
+    const dx = div.x - threatX, dy = div.y - threatY;
+    const len = Math.hypot(dx, dy) || 1;
+    const rx = clamp(Math.round(div.x + (dx / len) * 20), 0, GRID_W - 1);
+    const ry = clamp(Math.round(div.y + (dy / len) * 20), 0, GRID_H - 1);
+    const retreatProv = findNearestOwnedProv(div.owner, rx, ry);
+    if (retreatProv >= 0) {
+      div.provId = retreatProv;
+      div.x = provCx[retreatProv];
+      div.y = provCy[retreatProv];
+      div.stuckTicks = 0;
+    }
+  }
+
+  function advanceDivisionToward(div, targetProv) {
+    const n = nations[div.owner];
+    if (!n || targetProv < 0) return;
+
+    let isDirectlyAdjacent = false;
+    const sAdj = provAdjOffset[div.provId], eAdj = provAdjOffset[div.provId + 1];
+    for (let k = sAdj; k < eAdj; k++) {
+      if (provAdjList[k] === targetProv) { isDirectlyAdjacent = true; break; }
+    }
+
+    let nextProv = -1;
+    if (isDirectlyAdjacent) {
+      nextProv = targetProv;
+    } else {
+      const tx = provCx[targetProv], ty = provCy[targetProv];
+      const dx = tx - div.x, dy = ty - div.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1) return;
+
+      // Fast strategic redeployment when rushing from rear to assigned frontline slot; steady pace on the line
+      const combatSpeed = n.doc === 'blitz' ? 5.2 : (n.doc === 'network' ? 4.4 : 3.6);
+      const docSpeed = div.isDeploying ? 16.0 : combatSpeed;
+      const stepLen = Math.min(dist, docSpeed);
+      const nx = clamp(Math.round(div.x + (dx / dist) * stepLen), 0, GRID_W - 1);
+      const ny = clamp(Math.round(div.y + (dy / dist) * stepLen), 0, GRID_H - 1);
+      const cell = ny * GRID_W + nx;
+
+      if (!landMask[cell]) {
+        const bridge = isPointOnSeaCrossingBridge(nx, ny) || isPointOnSeaCrossingBridge(div.x, div.y);
+        if (bridge) {
+          div.x = nx;
+          div.y = ny;
+          const d1 = Math.hypot(nx - bridge.x1, ny - bridge.y1);
+          const d2 = Math.hypot(nx - bridge.x2, ny - bridge.y2);
+          if (d1 < 14) nextProv = bridge.p1;
+          else if (d2 < 14) nextProv = bridge.p2;
+          else return;
+        } else {
+          // Smart coastline pathfinding: walk along adjacent land provinces around fjords/bays instead of freezing at water!
+          let bestDetourProv = -1;
+          let bestDetourScore = Infinity;
+          for (let k = sAdj; k < eAdj; k++) {
+            const nb = provAdjList[k];
+            if (provArea[nb] === 0) continue;
+            const nbO = provOwner[nb];
+            if (nbO !== div.owner && !n.allies.has(nbO) && !n.enemies.has(nbO)) continue;
+            const dGoal = Math.hypot(provCx[nb] - tx, provCy[nb] - ty);
+            const jitter = ((div.stuckTicks || 0) > 0) ? (Math.sin(nb * 1.3 + div.id) * 14) : 0;
+            if (dGoal + jitter < bestDetourScore) {
+              bestDetourScore = dGoal + jitter;
+              bestDetourProv = nb;
+            }
+          }
+          if (bestDetourProv >= 0) {
+            nextProv = bestDetourProv;
+            div.stuckTicks = (div.stuckTicks || 0) + 1;
+          } else {
+            return;
+          }
+        }
+      } else {
+        nextProv = cellProvId[cell];
+      }
+    }
+
+    if (nextProv < 0) return;
+    const nextOwner = provOwner[nextProv];
+
+    const encircled = isDivisionEncircled(div);
+    if (encircled) div.troopsK = Math.max(5, div.troopsK * 0.90);
+
+    if (nextOwner === div.owner || n.allies.has(nextOwner)) {
+      div.provId = nextProv;
+      div.x = provCx[nextProv];
+      div.y = provCy[nextProv];
+      div.stuckTicks = Math.max(0, (div.stuckTicks || 0) - 1);
+      return;
+    }
+
+    if (n.enemies.has(nextOwner)) {
+      let touchesFriendly = false;
+      const ns = provAdjOffset[nextProv], ne = provAdjOffset[nextProv + 1];
+      for (let k = ns; k < ne; k++) {
+        const nbO = provOwner[provAdjList[k]];
+        if (nbO === div.owner || n.allies.has(nbO)) { touchesFriendly = true; break; }
+      }
+      if (!touchesFriendly) {
+        // Walk along adjacent friendly/allied provinces toward the enemy province
+        let stepAroundProv = -1;
+        let stepAroundDist = Infinity;
+        for (let k = sAdj; k < eAdj; k++) {
+          const nb = provAdjList[k];
+          const nbO = provOwner[nb];
+          if (nbO === div.owner || n.allies.has(nbO)) {
+            const d = Math.hypot(provCx[nb] - provCx[nextProv], provCy[nb] - provCy[nextProv]);
+            if (d < stepAroundDist) { stepAroundDist = d; stepAroundProv = nb; }
+          }
+        }
+        if (stepAroundProv >= 0 && stepAroundProv !== div.provId) {
+          div.provId = stepAroundProv;
+          div.x = provCx[stepAroundProv];
+          div.y = provCy[stepAroundProv];
+        }
+        return;
+      }
+
+      const targetX = provCx[nextProv], targetY = provCy[nextProv];
+
+      let friendlySupport = 0;
+      for (let i = 0; i < divisions.length; i++) {
+        const fd = divisions[i];
+        if (fd !== div && (fd.owner === div.owner || n.allies.has(fd.owner))) {
+          if (Math.hypot(fd.x - targetX, fd.y - targetY) < 34) friendlySupport += fd.troopsK * 0.48;
+        }
+      }
+
+      let defPower = 14;
+      const defenders = [];
+      for (let i = 0; i < divisions.length; i++) {
+        const od = divisions[i];
+        if (od.owner === nextOwner && Math.hypot(od.x - targetX, od.y - targetY) < 28) {
+          const defMod = isDivisionEncircled(od) ? 0.25 : 0.95;
+          defPower += od.troopsK * defMod;
+          defenders.push(od);
+        }
+      }
+
+      const momentum = 1 + Math.min(0.65, (div.stuckTicks || 0) * 0.16);
+      const rankDiff = getHiddenCombatTier(n) - getHiddenCombatTier(nations[nextOwner]);
+      const rankMult = rankDiff > 0 ? (1 + rankDiff * 0.36) : (rankDiff < 0 ? Math.max(0.38, 1 + rankDiff * 0.2) : 1.0);
+      const tacticBonus = (n.tactic === 'center_push') ? 1.18 : 1.0;
+      const atkMod = (encircled ? 0.25 : 1.0) * (n.doc === 'blitz' ? 1.28 : (n.doc === 'mass' ? 1.15 : 1.08)) * momentum * rankMult * tacticBonus;
+      const atkPower = (div.troopsK + friendlySupport) * atkMod * (0.90 + Math.random() * 0.24);
+
+      const lossA = clamp(defPower * 0.008, 0.05, 1.4);
+      const lossD = clamp(atkPower * 0.011, 0.08, 2.2);
+      n.currentWarLossesK += lossA;
+      n.totalLossesK += lossA;
+      if (nations[nextOwner]) {
+        nations[nextOwner].currentWarLossesK += lossD;
+        nations[nextOwner].totalLossesK += lossD;
+      }
+      totalGlobalCasualtiesK += (lossA + lossD);
+
+      activeAttacks.push({ x1: div.x, y1: div.y, x2: targetX, y2: targetY, color: n.hex, battle: true, life: 16 });
+
+      if (atkPower > defPower || (rankDiff >= 2 && (div.stuckTicks || 0) >= 2)) {
+        const radius = clamp(2.8 + Math.sqrt(div.troopsK + friendlySupport * 0.3) * 0.10, 3.0, 4.8);
+        captureCircleAround(nextProv, div.owner, radius);
+        div.provId = nextProv;
+        div.x = targetX;
+        div.y = targetY;
+        div.stuckTicks = 0;
+        div.troopsK = Math.max(8, div.troopsK - defPower * 0.04);
+
+        for (let k = 0; k < defenders.length; k++) {
+          const defDiv = defenders[k];
+          defDiv.troopsK -= (atkPower * 0.18) / defenders.length;
+          if (defDiv.troopsK <= 6) divisions = divisions.filter(d => d.id !== defDiv.id);
+          else retreatDivisionFrom(defDiv, div.x, div.y);
+        }
+      } else {
+        div.stuckTicks = (div.stuckTicks || 0) + 1;
+        div.troopsK = Math.max(8, div.troopsK - defPower * 0.045);
+        for (let k = 0; k < defenders.length; k++) {
+          defenders[k].troopsK = Math.max(7, defenders[k].troopsK - atkPower * 0.045);
+        }
+      }
+    }
+  }
+
+  function stepSimulation() {
+    simTick++;
+
+    if (simTick % 12 === 0) {
+      for (const n of nations) {
+        if (!n.alive) continue;
+        const upkeepMult = n.readiness === 'total' ? 1.45 : (n.readiness === 'demil' ? 0.55 : 1.0);
+        n.gdp += 2 + Math.round(n.provCount * 0.012);
+        n.gold = Math.max(0, n.gold + 14 + Math.round(n.provCount * 0.03 + n.gdp * 0.02) - Math.round(n.armyK * 0.02 * upkeepMult));
+        n.manpowerK += 12 + Math.round(n.provCount * 0.02);
+
+        const myDivs = divisions.filter(d => d.owner === n.id);
+        const spawnProv = findFrontlineSpawnCity(n.id);
+        if (n.enemies.size > 0 && myDivs.length < 64 && n.manpowerK >= 130 && n.gold >= 80 && spawnProv >= 0) {
+          n.manpowerK -= 110;
+          n.gold -= 70;
+          divisions.push({
+            id: Date.now() + Math.floor(Math.random() * 100000),
+            owner: n.id,
+            provId: spawnProv,
+            x: provCx[spawnProv],
+            y: provCy[spawnProv],
+            renderX: provCx[spawnProv],
+            renderY: provCy[spawnProv],
+            pulsePhase: Math.random() * Math.PI * 2,
+            troopsK: 110,
+            anchorIndex: myDivs.length,
+            stuckTicks: 0,
+            role: myDivs.length % 4 === 3 ? 'reserve' : 'front',
+            name: `${myDivs.length + 1}th Division`
+          });
+        }
+      }
+      recalcNationStats();
+    }
+
+    if (diplomacyAiEnabled && simTick % 28 === 0) {
+      const aliveNations = nations.filter(n => n.alive && n.aiEnabled && n.overlordId < 0 && !(gameMode === 'player' && n.id === playerNationId));
+      if (aliveNations.length > 1) {
+        const actor = aliveNations[Math.floor(Math.random() * aliveNations.length)];
+        if (actor.enemies.size === 0 && Math.random() < 0.45) {
+          let bestTarget = -1, bestDist = Infinity;
+          for (const other of nations) {
+            if (!other.alive || other.id === actor.id || actor.allies.has(other.id) || other.overlordId === actor.id) continue;
+            const d = Math.hypot(other.labelX - actor.labelX, other.labelY - actor.labelY);
+            if (d < bestDist) { bestDist = d; bestTarget = other.id; }
+          }
+          if (bestTarget >= 0 && bestDist < 340) declareWar(actor.id, bestTarget);
+        } else if (!fightUntilCapitulation && actor.enemies.size > 0 && Math.random() < 0.08) {
+          const eId = Array.from(actor.enemies)[0];
+          makePeace(actor.id, eId);
+        }
+      }
+    }
+
+    if (simTick % 3 === 0) {
+      // Precompute linearly ordered frontline slots & keep stable division order so divisions never orbit in circles
+      const frontSlotsByNation = new Map();
+      const divListByNation = new Map();
+      for (let i = 0; i < divisions.length; i++) {
+        const d = divisions[i];
+        const n = nations[d.owner];
+        if (!n || !n.alive || n.enemies.size === 0) continue;
+        if (!divListByNation.has(d.owner)) {
+          divListByNation.set(d.owner, []);
+          frontSlotsByNation.set(d.owner, buildOrderedFrontSlotsForNation(d.owner));
+        }
+        divListByNation.get(d.owner).push(d);
+      }
+
+      for (const [ownerId, myDivs] of divListByNation.entries()) {
+        const n = nations[ownerId];
+        if (gameMode === 'player' && n.id === playerNationId && !playerAutoFront) continue;
+        const orderedSlots = frontSlotsByNation.get(ownerId) || [];
+
+        // Keep stable order by anchorIndex (no per-tick circular angle re-sorting)
+        myDivs.sort((a, b) => (a.anchorIndex ?? a.id) - (b.anchorIndex ?? b.id));
+
+        for (let idx = 0; idx < myDivs.length; idx++) {
+          const d = myDivs[idx];
+          const curOwner = provOwner[d.provId];
+          if (curOwner !== d.owner && !n.allies.has(curOwner) && n.overlordId !== curOwner) {
+            const homeProv = findNearestOwnedProv(d.owner, d.x, d.y);
+            if (homeProv >= 0) {
+              d.provId = homeProv;
+              d.x = provCx[homeProv];
+              d.y = provCy[homeProv];
+            }
+          }
+
+          const targetProv = pickFrontlineTargetForDivision(d, idx, orderedSlots, idx, myDivs.length);
+          if (targetProv >= 0) {
+            advanceDivisionToward(d, targetProv);
+          } else {
+            let bestEnemyProv = -1, bestED = Infinity;
+            for (const eId of n.enemies) {
+              const en = nations[eId];
+              if (en && en.alive) {
+                const ed = (en.labelX - d.x) ** 2 + (en.labelY - d.y) ** 2;
+                if (ed < bestED) { bestED = ed; bestEnemyProv = en.capitalProvId; }
+              }
+            }
+            if (bestEnemyProv >= 0) advanceDivisionToward(d, bestEnemyProv);
+          }
+        }
+      }
+
+      applyFriendlyFrontlineSeparation();
+      rebuildFrontlineClusters();
+    }
+
+    if (simTick % 45 === 0) saveAutoState(true);
+
+    for (let i = activeAttacks.length - 1; i >= 0; i--) {
+      activeAttacks[i].life--;
+      if (activeAttacks[i].life <= 0) activeAttacks.splice(i, 1);
+    }
+
+    if (simTick % 12 === 0) updateAllUI();
+  }
+
+  function renderPoliticalBuffer() {
+    const data = polImgData.data;
+    const satData = satCtx.getImageData(0, 0, GRID_W, GRID_H).data;
+
+    for (let i = 0; i < TOTAL_CELLS; i++) {
+      const idx = i * 4;
+      const sr = satData[idx], sg = satData[idx + 1], sb = satData[idx + 2];
+
+      if (!landMask[i]) {
+        data[idx] = sr; data[idx + 1] = sg; data[idx + 2] = sb; data[idx + 3] = 255;
+        continue;
+      }
+
+      const pid = cellProvId[i];
+      const owner = pid >= 0 ? provOwner[pid] : -1;
+      if (owner >= 0 && owner < nations.length) {
+        const rgb = nations[owner].rgb;
+        let isNationBorder = false;
+        if (borderMask[i]) {
+          const rPid = (i + 1 < TOTAL_CELLS) ? cellProvId[i + 1] : -1;
+          const dPid = (i + GRID_W < TOTAL_CELLS) ? cellProvId[i + GRID_W] : -1;
+          if ((rPid >= 0 && provOwner[rPid] !== owner) || (dPid >= 0 && provOwner[dPid] !== owner)) isNationBorder = true;
+        }
+
+        if (isNationBorder) {
+          data[idx] = Math.round(rgb[0] * 0.35);
+          data[idx + 1] = Math.round(rgb[1] * 0.35);
+          data[idx + 2] = Math.round(rgb[2] * 0.35);
+        } else {
+          const blend = 0.62;
+          const microDim = borderMask[i] ? 0.92 : 1.0;
+          data[idx] = Math.round((sr * (1 - blend) + rgb[0] * blend) * microDim);
+          data[idx + 1] = Math.round((sg * (1 - blend) + rgb[1] * blend) * microDim);
+          data[idx + 2] = Math.round((sb * (1 - blend) + rgb[2] * blend) * microDim);
+        }
+      } else {
+        data[idx] = sr; data[idx + 1] = sg; data[idx + 2] = sb;
+      }
+      data[idx + 3] = 255;
+    }
+
+    polCtx.putImageData(polImgData, 0, 0);
+    polDirty = false;
+  }
+
+  function drawCoastalTides() {
+    if (cam.scale < 0.65) return;
+    const t = performance.now() * 0.0022;
+    const waveAlpha = 0.09 + 0.06 * Math.sin(t);
+    const shiftX = Math.cos(t * 0.7) * 1.6 * cam.scale;
+    const shiftY = Math.sin(t * 0.9) * 1.2 * cam.scale;
+
+    ctx.save();
+    ctx.globalCompositeOperation = 'screen';
+    ctx.globalAlpha = waveAlpha;
+    ctx.drawImage(satCanvas, cam.x + shiftX, cam.y + shiftY, GRID_W * cam.scale, GRID_H * cam.scale);
+    ctx.restore();
+  }
+
+  function getBrightCountryNumberColor(rgb) {
+    const r = Math.min(255, Math.round(rgb[0] * 0.65 + 115));
+    const g = Math.min(255, Math.round(rgb[1] * 0.65 + 115));
+    const b = Math.min(255, Math.round(rgb[2] * 0.65 + 115));
+    return `rgb(${r},${g},${b})`;
+  }
+
+  function drawCountryLabels() {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const n of nations) {
+      if (!n.alive || n.provCount < 6) continue;
+      const sx = cam.x + n.labelX * cam.scale;
+      const sy = cam.y + n.labelY * cam.scale;
+      if (sx < -120 || sx > mainCanvas.width + 120 || sy < -60 || sy > mainCanvas.height + 60) continue;
+
+      const size = clamp(Math.sqrt(n.provCount) * 0.55 * cam.scale, 8, 22);
+      if (size < 7.5 && cam.scale < 1.2) continue;
+
+      const isInitiator = pendingDiploAction && pendingDiploAction.initiatorId === n.id;
+      ctx.font = `800 ${size.toFixed(1)}px -apple-system, BlinkMacSystemFont, sans-serif`;
+      ctx.lineWidth = Math.max(2.4, size * 0.22);
+      ctx.strokeStyle = 'rgba(5, 8, 16, 0.88)';
+      const labelTxt = (n.isMajor ? '★ ' : '') + n.name.toUpperCase() + (n.overlordId >= 0 ? ' [P]' : '');
+      ctx.strokeText(labelTxt, sx, sy);
+      ctx.fillStyle = isInitiator ? '#f87171' : (n.id === selectedNationId ? '#fde047' : '#f8fafc');
+      ctx.fillText(labelTxt, sx, sy);
+    }
+    ctx.restore();
+  }
+
+  function drawFrontlinesAndBigNumbers() {
+    if (frontlineGroups.length === 0) return;
+    ctx.save();
+
+    for (let g = 0; g < frontlineGroups.length; g++) {
+      const fg = frontlineGroups[g];
+      const n = nations[fg.owner];
+      if (!n || !n.alive) continue;
+
+      if (cam.scale >= 1.15) {
+        for (let a = 0; a < fg.arrows.length; a++) {
+          const ar = fg.arrows[a];
+          const sx1 = cam.x + ar.x1 * cam.scale, sy1 = cam.y + ar.y1 * cam.scale;
+          const scx = cam.x + ar.cx * cam.scale, scy = cam.y + ar.cy * cam.scale;
+          const sx2 = cam.x + ar.x2 * cam.scale, sy2 = cam.y + ar.y2 * cam.scale;
+
+          ctx.strokeStyle = 'rgba(15, 15, 18, 0.72)';
+          ctx.lineWidth = Math.max(1.8, cam.scale * 2.1);
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(sx1, sy1);
+          ctx.quadraticCurveTo(scx, scy, sx2, sy2);
+          ctx.stroke();
+
+          const ang = Math.atan2(sy2 - scy, sx2 - scx);
+          const headLen = Math.max(5, cam.scale * 6.5);
+          ctx.fillStyle = 'rgba(15, 15, 18, 0.78)';
+          ctx.beginPath();
+          ctx.moveTo(sx2, sy2);
+          ctx.lineTo(sx2 - headLen * Math.cos(ang - 0.42), sy2 - headLen * Math.sin(ang - 0.42));
+          ctx.lineTo(sx2 - headLen * 0.65 * Math.cos(ang), sy2 - headLen * 0.65 * Math.sin(ang));
+          ctx.lineTo(sx2 - headLen * Math.cos(ang + 0.42), sy2 - headLen * Math.sin(ang + 0.42));
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      const sx = cam.x + fg.x * cam.scale;
+      const sy = cam.y + fg.y * cam.scale;
+      if (sx < -160 || sx > mainCanvas.width + 160 || sy < -80 || sy > mainCanvas.height + 80) continue;
+
+      const txt = formatSoldiersDots(fg.troopsK);
+      const fontSize = clamp(12.5 * cam.scale, 10, 24);
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(fg.angle);
+      ctx.font = `900 ${fontSize.toFixed(1)}px "Arial Black", Impact, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = Math.max(3.2, fontSize * 0.24);
+      ctx.strokeStyle = 'rgba(8, 10, 15, 0.94)';
+      ctx.strokeText(txt, 0, 0);
+      ctx.fillStyle = getBrightCountryNumberColor(n.rgb);
+      ctx.fillText(txt, 0, 0);
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  function drawDivisions() {
+    ctx.save();
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const nowSec = performance.now() * 0.005;
+
+    for (let i = 0; i < divisions.length; i++) {
+      const d = divisions[i];
+      const n = nations[d.owner];
+      if (!n || !n.alive || n.enemies.size === 0) continue;
+
+      if (d.renderX === undefined) { d.renderX = d.x; d.renderY = d.y; }
+      const dx = d.x - d.renderX;
+      const dy = d.y - d.renderY;
+      d.renderX += dx * 0.12;
+      d.renderY += dy * 0.12;
+
+      const moving = (dx * dx + dy * dy) > 0.25;
+      const bobY = moving ? Math.sin(nowSec * 1.4 + (d.pulsePhase || 0)) * 0.8 : 0;
+
+      const sx = cam.x + d.renderX * cam.scale;
+      const sy = cam.y + d.renderY * cam.scale + bobY;
+      if (sx < -40 || sx > mainCanvas.width + 40 || sy < -30 || sy > mainCanvas.height + 30) continue;
+
+      const isSel = (d.id === selectedDivId);
+      const label = formatK(d.troopsK);
+      ctx.font = '800 9.5px -apple-system, sans-serif';
+      const w = Math.max(28, ctx.measureText(label).width + 9);
+      const h = 14;
+
+      const pulse = 0.5 + 0.5 * Math.sin(nowSec + (d.pulsePhase || 0));
+      ctx.save();
+      ctx.globalAlpha = moving ? (0.28 + pulse * 0.25) : 0.14;
+      ctx.fillStyle = n.hex;
+      ctx.beginPath();
+      ctx.arc(sx, sy, (w * 0.55) + pulse * 2.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      ctx.fillStyle = isSel ? '#1d4ed8' : 'rgba(10, 16, 28, 0.88)';
+      ctx.strokeStyle = isSel ? '#fde047' : n.hex;
+      ctx.lineWidth = isSel ? 2.1 : 1.5;
+      ctx.beginPath();
+      ctx.roundRect(sx - w / 2, sy - h / 2, w, h, 4);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.fillText(label, sx, sy + 0.5);
+    }
+    ctx.restore();
+  }
+
+  function drawCities() {
+    if (cam.scale < 0.72) return;
+    ctx.save();
+    ctx.font = '600 10px -apple-system, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+
+    for (const c of cities) {
+      if (!c.major && cam.scale < 1.35) continue;
+      const sx = cam.x + c.x * cam.scale;
+      const sy = cam.y + c.y * cam.scale;
+      if (sx < -40 || sx > mainCanvas.width + 40 || sy < -20 || sy > mainCanvas.height + 20) continue;
+
+      const owner = provOwner[c.provId];
+      const isCapital = owner >= 0 && nations[owner]?.capitalProvId === c.provId;
+
+      ctx.fillStyle = isCapital ? '#fde047' : '#ffffff';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(sx, sy, isCapital ? 3.5 : 2.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+
+      if (cam.scale >= 1.1 || isCapital) {
+        ctx.strokeStyle = 'rgba(7, 11, 20, 0.85)';
+        ctx.lineWidth = 2.5;
+        ctx.strokeText(c.name, sx + 6, sy);
+        ctx.fillStyle = isCapital ? '#fef08a' : '#e2e8f0';
+        ctx.fillText(c.name, sx + 6, sy);
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawFrame() {
+    ctx.fillStyle = '#070b14';
+    ctx.fillRect(0, 0, mainCanvas.width, mainCanvas.height);
+
+    if (mapMode === 'political') {
+      if (polDirty && provCount > 0) renderPoliticalBuffer();
+      ctx.drawImage(polCanvas, cam.x, cam.y, GRID_W * cam.scale, GRID_H * cam.scale);
+    } else {
+      ctx.drawImage(satCanvas, cam.x, cam.y, GRID_W * cam.scale, GRID_H * cam.scale);
+    }
+
+    drawCoastalTides();
+
+    if (seaCrossings.length > 0 && cam.scale >= 0.75) {
+      ctx.save();
+      ctx.strokeStyle = 'rgba(125, 211, 252, 0.35)';
+      ctx.lineWidth = Math.max(1, cam.scale * 1.1);
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath();
+      for (let i = 0; i < seaCrossings.length; i++) {
+        const sc = seaCrossings[i];
+        ctx.moveTo(cam.x + sc.x1 * cam.scale, cam.y + sc.y1 * cam.scale);
+        ctx.lineTo(cam.x + sc.x2 * cam.scale, cam.y + sc.y2 * cam.scale);
+      }
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (activeAttacks.length > 0 && mapMode !== 'physical') {
+      ctx.save();
+      for (const a of activeAttacks) {
+        const alpha = clamp(a.life / 16, 0, 1);
+        const sx2 = cam.x + a.x2 * cam.scale;
+        const sy2 = cam.y + a.y2 * cam.scale;
+        if (a.battle) {
+          ctx.globalAlpha = alpha * 0.34;
+          ctx.fillStyle = '#fef08a';
+          ctx.beginPath();
+          ctx.arc(sx2, sy2, Math.max(3.5, cam.scale * 4.8), 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+
+    if (mapMode !== 'physical') {
+      drawCountryLabels();
+      drawFrontlinesAndBigNumbers();
+      drawDivisions();
+    }
+    drawCities();
+  }
+
+  function resetCamera() {
+    const scaleX = mainCanvas.width / GRID_W;
+    const scaleY = mainCanvas.height / GRID_H;
+    cam.scale = Math.min(scaleX, scaleY) * 0.96;
+    cam.x = (mainCanvas.width - GRID_W * cam.scale) * 0.5;
+    cam.y = (mainCanvas.height - GRID_H * cam.scale) * 0.5;
+  }
+
+  function screenToGrid(sx, sy) {
+    return [Math.floor((sx - cam.x) / cam.scale), Math.floor((sy - cam.y) / cam.scale)];
+  }
+
+  function applyBorderBrushAt(gx, gy) {
+    if (selectedNationId < 0 || selectedNationId >= nations.length) return;
+    const radius = parseInt(document.getElementById('brushSizeRange').value, 10) || 18;
+    const r2 = radius * radius;
+    const minX = clamp(gx - radius, 0, GRID_W - 1);
+    const maxX = clamp(gx + radius, 0, GRID_W - 1);
+    const minY = clamp(gy - radius, 0, GRID_H - 1);
+    const maxY = clamp(gy + radius, 0, GRID_H - 1);
+
+    let changed = false;
+    for (let y = minY; y <= maxY; y++) {
+      const row = y * GRID_W;
+      for (let x = minX; x <= maxX; x++) {
+        if ((x - gx) ** 2 + (y - gy) ** 2 > r2) continue;
+        const pid = cellProvId[row + x];
+        if (pid >= 0 && provOwner[pid] !== selectedNationId) { provOwner[pid] = selectedNationId; changed = true; }
+      }
+    }
+    if (changed) { polDirty = true; recalcNationStats(); }
+  }
+
+  const activePointers = new Map();
+  let lastPinchDist = 0;
+  let isDragging = false;
+  let dragMoved = false;
+  let lastPtrX = 0, lastPtrY = 0;
+
+  mainCanvas.addEventListener('pointerdown', (e) => {
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (activePointers.size === 1) {
+      isDragging = true;
+      dragMoved = false;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+      if (currentTool === 'brush' && selectedNationId >= 0) {
+        const [gx, gy] = screenToGrid(e.clientX, e.clientY);
+        applyBorderBrushAt(gx, gy);
+      }
+    } else if (activePointers.size === 2) {
+      const pts = Array.from(activePointers.values());
+      lastPinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+    }
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!activePointers.has(e.pointerId)) return;
+    activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+    if (activePointers.size === 2) {
+      const pts = Array.from(activePointers.values());
+      const dist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
+      const midX = (pts[0].x + pts[1].x) * 0.5;
+      const midY = (pts[0].y + pts[1].y) * 0.5;
+      if (lastPinchDist > 4) {
+        const newScale = clamp(cam.scale * (dist / lastPinchDist), 0.35, 12);
+        cam.x = midX - (midX - cam.x) * (newScale / cam.scale);
+        cam.y = midY - (midY - cam.y) * (newScale / cam.scale);
+        cam.scale = newScale;
+      }
+      lastPinchDist = dist;
+      dragMoved = true;
+      return;
+    }
+
+    if (!isDragging || activePointers.size !== 1) return;
+    const dx = e.clientX - lastPtrX;
+    const dy = e.clientY - lastPtrY;
+    if (Math.hypot(dx, dy) > 4) dragMoved = true;
+    lastPtrX = e.clientX;
+    lastPtrY = e.clientY;
+
+    if (currentTool === 'brush' && selectedNationId >= 0) {
+      const [gx, gy] = screenToGrid(e.clientX, e.clientY);
+      applyBorderBrushAt(gx, gy);
+    } else {
+      cam.x += dx;
+      cam.y += dy;
+    }
+  });
+
+  window.addEventListener('pointerup', (e) => {
+    const wasSingle = activePointers.size === 1;
+    activePointers.delete(e.pointerId);
+    if (activePointers.size < 2) lastPinchDist = 0;
+    if (!isDragging) return;
+    if (activePointers.size === 0) isDragging = false;
+    if (wasSingle && !dragMoved) handleMapClick(e.clientX, e.clientY);
+  });
+
+  mainCanvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.15 : 0.87;
+    const newScale = clamp(cam.scale * factor, 0.35, 12);
+    cam.x = e.clientX - (e.clientX - cam.x) * (newScale / cam.scale);
+    cam.y = e.clientY - (e.clientY - cam.y) * (newScale / cam.scale);
+    cam.scale = newScale;
+  }, { passive: false });
+
+  function handleMapClick(sx, sy) {
+    const [gx, gy] = screenToGrid(sx, sy);
+    if (gx < 0 || gx >= GRID_W || gy < 0 || gy >= GRID_H) return;
+
+    const pid = cellProvId[gy * GRID_W + gx];
+    const clickedOwner = pid >= 0 ? provOwner[pid] : -1;
+
+    if (pendingDiploAction) {
+      if (clickedOwner < 0 || !nations[clickedOwner]?.alive) {
+        showToast('Нажмите на территорию страны!');
+        return;
+      }
+      if (pendingDiploAction.initiatorId < 0) {
+        openInspector(clickedOwner);
+        beginDiploTargetSelection(pendingDiploAction.type, clickedOwner);
+        return;
+      } else {
+        const initiatorId = pendingDiploAction.initiatorId;
+        if (clickedOwner === initiatorId) {
+          showToast('Выберите другую страну в качестве цели!');
+          return;
+        }
+        const actionType = pendingDiploAction.type;
+        clearPendingDiploAction();
+        setTool('inspect');
+
+        if (actionType === 'war') declareWar(initiatorId, clickedOwner);
+        else if (actionType === 'ally') formAlliance(initiatorId, clickedOwner);
+        openInspector(initiatorId);
+        return;
+      }
+    }
+
+    for (const d of divisions) {
+      const n = nations[d.owner];
+      if (!n || !n.alive || n.enemies.size === 0) continue;
+      const dsx = cam.x + d.x * cam.scale;
+      const dsy = cam.y + d.y * cam.scale;
+      if (Math.hypot(dsx - sx, dsy - sy) < 16) {
+        selectedDivId = d.id;
+        openInspector(d.owner);
+        return;
+      }
+    }
+
+    if (pid < 0) return;
+
+    if (currentTool === 'command' && selectedNationId >= 0 && pid >= 0) {
+      const targetOwner = provOwner[pid];
+      if (targetOwner >= 0 && targetOwner !== selectedNationId) declareWar(selectedNationId, targetOwner);
+      const myDivs = divisions.filter(d => d.owner === selectedNationId);
+      for (const d of myDivs.slice(0, 6)) advanceDivisionToward(d, pid);
+      rebuildFrontlineClusters();
+      return;
+    }
+
+    if (clickedOwner >= 0) openInspector(clickedOwner);
+  }
+
+  function saveAutoState(silent = false) {
+    if (provCount === 0 || nations.length === 0) return;
+    try {
+      const payload = {
+        activeMapType, currentEra, targetProvDensity, simTick, totalGlobalCasualtiesK, worldWarTriggered,
+        provCount, owners: Array.from(provOwner),
+        nations: nations.map(n => ({
+          id: n.id, name: n.name, hex: n.hex, ideo: n.ideo, doc: n.doc,
+          readiness: n.readiness, tactic: n.tactic, overlordId: n.overlordId,
+          gdp: n.gdp, gold: n.gold, manpowerK: n.manpowerK, armyK: n.armyK,
+          currentWarLossesK: n.currentWarLossesK, totalLossesK: n.totalLossesK,
+          capitalProvId: n.capitalProvId, capitalShifts: n.capitalShifts,
+          u: n.u, v: n.v, enemies: Array.from(n.enemies), allies: Array.from(n.allies)
+        }))
+      };
+      localStorage.setItem(AUTOSAVE_KEY, JSON.stringify(payload));
+      if (!silent) showToast('Auto-save updated!');
+    } catch (_) {}
+  }
+
+  function checkAutoSaveAvailable() {
+    try {
+      document.getElementById('resumeAutoSaveBtn').style.display = localStorage.getItem(AUTOSAVE_KEY) ? 'inline-flex' : 'none';
+    } catch (_) {}
+  }
+
+  async function resumeFromAutoSave() {
+    try {
+      const raw = localStorage.getItem(AUTOSAVE_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      activeMapType = saved.activeMapType || 'europe';
+      currentEra = saved.currentEra || 2026;
+      targetProvDensity = Math.max(100000, saved.provCount || 100000);
+      document.getElementById('mainMenu').classList.add('hidden');
+      await startNewCampaign();
+      if (saved.owners && saved.owners.length === provCount) {
+        for (let i = 0; i < provCount; i++) provOwner[i] = saved.owners[i];
+        for (let i = 0; i < saved.nations.length && i < nations.length; i++) {
+          const sn = saved.nations[i];
+          const n = nations[i];
+          n.hex = sn.hex || n.hex;
+          n.rgb = hexToRgb(n.hex);
+          n.readiness = sn.readiness || 'standard';
+          n.tactic = sn.tactic || 'balanced';
+          n.overlordId = sn.overlordId ?? -1;
+          n.gdp = sn.gdp ?? n.gdp;
+          n.gold = sn.gold ?? n.gold;
+          n.manpowerK = sn.manpowerK ?? n.manpowerK;
+          n.currentWarLossesK = sn.currentWarLossesK ?? 0;
+          n.totalLossesK = sn.totalLossesK ?? 0;
+          n.enemies = new Set(sn.enemies || []);
+          n.allies = new Set(sn.allies || []);
+        }
+        simTick = saved.simTick || 0;
+        totalGlobalCasualtiesK = saved.totalGlobalCasualtiesK || 0;
+        worldWarTriggered = !!saved.worldWarTriggered;
+        recalcNationStats();
+        rebuildArmyDivisionsAndFronts();
+        polDirty = true;
+        updateAllUI();
+        showToast('Auto-save restored!');
+      }
+    } catch (_) {}
+  }
+
+  window.addEventListener('beforeunload', (e) => {
+    if (provCount > 0 && nations.some(n => n.alive)) {
+      saveAutoState(true);
+      e.preventDefault();
+      e.returnValue = '';
+    }
+  });
+
+  function showToast(msg) {
+    const el = document.getElementById('toastBox');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove('show'), 2600);
+  }
+
+  function addNews(msg) {
+    const box = document.getElementById('newsTicker');
+    const item = document.createElement('div');
+    item.className = 'news-item';
+    item.textContent = msg;
+    box.prepend(item);
+    while (box.children.length > 4) box.removeChild(box.lastChild);
+  }
+
+  function setTool(toolName) {
+    currentTool = toolName;
+    document.querySelectorAll('[data-tool]').forEach(b => {
+      b.classList.toggle('active', b.getAttribute('data-tool') === toolName);
+    });
+  }
+
+  function openInspector(nId) {
+    selectedNationId = nId;
+    document.getElementById('inspectorPanel').classList.add('visible');
+    updateInspector();
+  }
+
+  function updateInspector() {
+    if (selectedNationId < 0 || !nations[selectedNationId]) return;
+    const n = nations[selectedNationId];
+    document.getElementById('inspColorPicker').value = n.hex;
+    document.getElementById('inspName').textContent = n.name;
+    document.getElementById('inspMajorBadge').style.display = n.isMajor ? 'inline-block' : 'none';
+    document.getElementById('inspSub').textContent = `${n.ideo.toUpperCase()} • ${n.doc.toUpperCase()}`;
+    document.getElementById('inspArmy').textContent = formatK(n.armyK);
+    document.getElementById('inspEcon').textContent = `${Math.round(n.gdp)} / ${Math.round(n.gold)}`;
+    document.getElementById('inspLosses').textContent = `${formatK(n.currentWarLossesK)} / ${formatK(n.totalLossesK)}`;
+    document.getElementById('inspPowerTier').textContent = `★ ${getHiddenCombatTier(n)} / 6`;
+
+    const lordName = n.overlordId >= 0 ? nations[n.overlordId]?.name : null;
+    const puppets = nations.filter(x => x.alive && x.overlordId === n.id).map(x => x.name);
+    document.getElementById('inspPuppetInfo').textContent =
+      (lordName ? `Puppet of ${lordName}` : 'Independent') + (puppets.length ? ` • Puppets: ${puppets.join(', ')}` : '');
+
+    const aiBtn = document.getElementById('inspAiToggleBtn');
+    aiBtn.textContent = n.aiEnabled ? '🤖 Nation AI: ON' : '🤖 Nation AI: OFF';
+    aiBtn.className = n.aiEnabled ? 'btn btn-sm btn-success' : 'btn btn-sm btn-danger';
+
+    const wars = Array.from(n.enemies).map(id => nations[id]?.name).filter(Boolean);
+    const allies = Array.from(n.allies).map(id => nations[id]?.name).filter(Boolean);
+    document.getElementById('inspWarsList').textContent = wars.length ? wars.join(', ') : 'None';
+    document.getElementById('inspAlliesList').textContent = allies.length ? allies.join(', ') : 'None';
+
+    document.querySelectorAll('[data-readiness]').forEach(b => b.classList.toggle('active', b.getAttribute('data-readiness') === n.readiness));
+    document.querySelectorAll('[data-tactic]').forEach(b => b.classList.toggle('active', b.getAttribute('data-tactic') === n.tactic));
+  }
+
+  function updateAllUI() {
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    const daysInMonth = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (dateStepMode === 'days') {
+      let remDays = Math.floor(simTick / 3);
+      let year = currentEra + Math.floor(remDays / 365);
+      remDays = remDays % 365;
+      let mIdx = 0;
+      while (mIdx < 11 && remDays >= daysInMonth[mIdx]) {
+        remDays -= daysInMonth[mIdx];
+        mIdx++;
+      }
+      document.getElementById('dateDisplay').textContent = `${remDays + 1} ${months[mIdx]} ${year}`;
+    } else {
+      const totalMonths = Math.floor(simTick / 8);
+      const year = currentEra + Math.floor(totalMonths / 12);
+      const month = months[totalMonths % 12];
+      document.getElementById('dateDisplay').textContent = `${month} ${year}`;
+    }
+    document.getElementById('aliveCountDisplay').textContent = nations.filter(n => n.alive).length;
+    const activeWarLosses = nations.reduce((acc, n) => acc + (n.alive ? n.currentWarLossesK : 0), 0);
+    document.getElementById('casualtiesDisplay').textContent = `${formatK(activeWarLosses)} / ${formatK(totalGlobalCasualtiesK)}`;
+
+    const dict = I18N[currentLang];
+    document.getElementById('playPauseBtn').innerHTML = isRunning ? `⏸ <span>${dict.pause}</span>` : `▶ <span>${dict.play}</span>`;
+
+    const aiBtn = document.getElementById('allAiBtn');
+    aiBtn.innerHTML = diplomacyAiEnabled ? `🤖 <span>${dict.allAiOn}</span>` : `🤖 <span>${dict.allAiOff}</span>`;
+    aiBtn.className = diplomacyAiEnabled ? 'btn btn-sm btn-success' : 'btn btn-sm btn-danger';
+
+    updateInspector();
+  }
+
+  function renderSavedMapsList() {
+    const db = loadAccountDB();
+    const userObj = currentUser ? db[currentUser] : null;
+    const list = document.getElementById('savedMapsList');
+    list.innerHTML = '';
+
+    const maps = userObj?.savedMaps || [];
+    if (maps.length === 0) {
+      list.innerHTML = `<div style="font-size:11.5px;color:#64748b;padding:8px;">No saved maps yet. Save during a campaign!</div>`;
+      return;
+    }
+
+    maps.forEach((m) => {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;background:rgba(30,41,59,0.75);padding:7px 10px;border-radius:8px;border:1px solid rgba(148,163,184,0.2);';
+      row.innerHTML = `
+        <div>
+          <div style="font-size:12px;font-weight:700;">${m.title}</div>
+          <div style="font-size:10px;color:#94a3b8;">${m.mapType.toUpperCase()} • ${m.era} • ${m.provCount} provs</div>
+        </div>
+        <button class="btn btn-sm btn-primary">Load</button>
+      `;
+      row.querySelector('button').onclick = () => loadSavedScenario(m);
+      list.appendChild(row);
+    });
+  }
+
+  function loadSavedScenario(data) {
+    activeMapType = data.mapType || 'europe';
+    currentEra = data.era || 2026;
+    targetProvDensity = Math.max(100000, data.provCount || 100000);
+    startNewCampaign().then(() => {
+      if (data.owners && data.owners.length === provCount) {
+        for (let i = 0; i < provCount; i++) provOwner[i] = data.owners[i];
+        recalcNationStats();
+        rebuildArmyDivisionsAndFronts();
+        polDirty = true;
+        showToast(`Loaded "${data.title}"`);
+      }
+    });
+  }
+
+  document.querySelectorAll('[data-map]').forEach(tile => {
+    tile.onclick = () => {
+      document.querySelectorAll('[data-map]').forEach(t => t.classList.remove('selected'));
+      tile.classList.add('selected');
+      activeMapType = tile.getAttribute('data-map');
+    };
+  });
+
+  document.querySelectorAll('[data-era]').forEach(tile => {
+    tile.onclick = () => {
+      document.querySelectorAll('[data-era]').forEach(t => t.classList.remove('selected'));
+      tile.classList.add('selected');
+      currentEra = parseInt(tile.getAttribute('data-era'), 10);
+    };
+  });
+
+  document.querySelectorAll('[data-density]').forEach(tile => {
+    tile.onclick = () => {
+      document.querySelectorAll('[data-density]').forEach(t => t.classList.remove('selected'));
+      tile.classList.add('selected');
+      targetProvDensity = parseInt(tile.getAttribute('data-density'), 10);
+      document.getElementById('provCounterBadge').textContent = targetProvDensity.toLocaleString();
+    };
+  });
+
+  document.querySelectorAll('[data-mode]').forEach(tile => {
+    tile.onclick = () => {
+      document.querySelectorAll('[data-mode]').forEach(t => t.classList.remove('selected'));
+      tile.classList.add('selected');
+      gameMode = tile.getAttribute('data-mode');
+    };
+  });
+
+  function loginUserAccount(username) {
+    currentUser = username;
+    const db = loadAccountDB();
+    const prof = db[username];
+    document.getElementById('loggedOutBox').style.display = 'none';
+    document.getElementById('loggedInBox').style.display = 'block';
+    document.getElementById('activeUserLabel').textContent = username;
+    if (prof?.settings) {
+      applyLanguage(prof.settings.lang || 'en');
+      dateStepMode = prof.settings.dateMode || 'days';
+      document.getElementById('dateModeDaysBtn').classList.toggle('active', dateStepMode === 'days');
+      document.getElementById('dateModeMonthsBtn').classList.toggle('active', dateStepMode === 'months');
+      maxCapitalRelocations = prof.settings.maxCapReloc ?? 2;
+      fightUntilCapitulation = prof.settings.fightToCap ?? true;
+    }
+    renderSavedMapsList();
+    showToast(`Welcome back, ${username}!`);
+  }
+
+  document.getElementById('loginBtn').onclick = () => {
+    const u = document.getElementById('loginUser').value.trim();
+    const p = document.getElementById('loginPass').value;
+    const db = loadAccountDB();
+    if (db[u] && db[u].password === p) loginUserAccount(u);
+    else showToast('Invalid username or password');
+  };
+
+  document.getElementById('registerBtn').onclick = () => {
+    const u = document.getElementById('loginUser').value.trim();
+    const p = document.getElementById('loginPass').value;
+    if (!u || !p) return showToast('Enter username and password');
+    const db = loadAccountDB();
+    if (db[u]) return showToast('Account already exists');
+    db[u] = { password: p, settings: { lang: currentLang, density: targetProvDensity, dateMode: dateStepMode, maxCapReloc: 2, fightToCap: true }, savedMaps: [] };
+    saveAccountDB(db);
+    loginUserAccount(u);
+  };
+
+  document.getElementById('guestBtn').onclick = () => { currentUser = null; showToast('Continuing as Guest'); };
+  document.getElementById('logoutBtn').onclick = () => {
+    currentUser = null;
+    document.getElementById('loggedOutBox').style.display = 'block';
+    document.getElementById('loggedInBox').style.display = 'none';
+    renderSavedMapsList();
+  };
+
+  document.getElementById('startCampaignBtn').onclick = () => startNewCampaign();
+  document.getElementById('resumeAutoSaveBtn').onclick = () => resumeFromAutoSave();
+  document.getElementById('backMenuBtn').onclick = () => {
+    isRunning = false;
+    saveAutoState(true);
+    checkAutoSaveAvailable();
+    clearPendingDiploAction();
+    document.getElementById('mainMenu').classList.remove('hidden');
+    renderSavedMapsList();
+  };
+  document.getElementById('playPauseBtn').onclick = () => { isRunning = !isRunning; updateAllUI(); };
+  document.getElementById('speedBtn').onclick = () => {
+    simSpeed = simSpeed === 1 ? 2 : (simSpeed === 2 ? 4 : 1);
+    document.getElementById('speedBtn').textContent = `${simSpeed}x`;
+  };
+  document.getElementById('viewPolBtn').onclick = () => {
+    mapMode = 'political';
+    document.getElementById('viewPolBtn').classList.add('active');
+    document.getElementById('viewSatBtn').classList.remove('active');
+  };
+  document.getElementById('viewSatBtn').onclick = () => {
+    mapMode = 'satellite';
+    document.getElementById('viewSatBtn').classList.add('active');
+    document.getElementById('viewPolBtn').classList.remove('active');
+  };
+  document.getElementById('allAiBtn').onclick = () => {
+    diplomacyAiEnabled = !diplomacyAiEnabled;
+    updateAllUI();
+    showToast(diplomacyAiEnabled ? 'Diplomacy AI Enabled' : 'Diplomacy AI Frozen (Fronts active)');
+  };
+  document.getElementById('openLastNewsBtn').onclick = () => {
+    if (lastNewspaper) document.getElementById('newspaperModal').classList.add('open');
+    else showToast('No major dispatches yet');
+  };
+  document.getElementById('closePaperBtn').onclick = () => document.getElementById('newspaperModal').classList.remove('open');
+
+  document.getElementById('inspColorPicker').oninput = (e) => {
+    if (selectedNationId < 0) return;
+    nations[selectedNationId].hex = e.target.value;
+    nations[selectedNationId].rgb = hexToRgb(e.target.value);
+    polDirty = true;
+  };
+  document.querySelectorAll('[data-readiness]').forEach(btn => {
+    btn.onclick = () => {
+      if (selectedNationId < 0) return;
+      nations[selectedNationId].readiness = btn.getAttribute('data-readiness');
+      updateInspector();
+    };
+  });
+  document.querySelectorAll('[data-tactic]').forEach(btn => {
+    btn.onclick = () => {
+      if (selectedNationId < 0) return;
+      nations[selectedNationId].tactic = btn.getAttribute('data-tactic');
+      updateInspector();
+    };
+  });
+
+  document.getElementById('geoJsonBtn').onclick = async () => {
+    const loader = document.getElementById('loadingOverlay');
+    loader.style.display = 'flex';
+    await initNationsFromGeoJSON(currentEra);
+    loader.style.display = 'none';
+    showToast(`GeoJSON borders synced for ${currentEra}!`);
+  };
+
+  document.getElementById('saveMapBtn').onclick = () => {
+    saveAutoState(false);
+    if (!currentUser) return;
+    const db = loadAccountDB();
+    db[currentUser].savedMaps.unshift({
+      title: `${activeMapType.toUpperCase()} ${currentEra} (${new Date().toLocaleTimeString()})`,
+      mapType: activeMapType, era: currentEra, provCount, owners: Array.from(provOwner)
+    });
+    saveAccountDB(db);
+  };
+
+  document.getElementById('exportScenarioBtn').onclick = () => {
+    const payload = JSON.stringify({ mapType: activeMapType, era: currentEra, provCount, owners: Array.from(provOwner) });
+    const blob = new Blob([payload], { type: 'application/json' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = `scenario_${activeMapType}_${currentEra}.json`;
+    a.click();
+    showToast('Exported scenario JSON!');
+  };
+
+  document.getElementById('importJsonInput').onchange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      try { const parsed = JSON.parse(reader.result); loadSavedScenario({ ...parsed, title: file.name }); }
+      catch (_) { showToast('Invalid JSON file'); }
+    };
+    reader.readAsText(file);
+  };
+
+  document.getElementById('uploadMapInput').onchange = (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const url = URL.createObjectURL(file);
+    loadMapImage(url).then(() => { polDirty = true; showToast('Custom satellite map loaded!'); });
+  };
+
+  document.querySelectorAll('[data-tool]').forEach(btn => {
+    btn.onclick = () => {
+      const tool = btn.getAttribute('data-tool');
+      setTool(tool);
+      if (tool === 'war' || tool === 'ally') {
+        const initiator = (gameMode === 'player' && playerNationId >= 0) ? playerNationId : selectedNationId;
+        beginDiploTargetSelection(tool, initiator);
+      } else {
+        clearPendingDiploAction();
+      }
+    };
+  });
+
+  document.getElementById('cancelDiploTargetBtn').onclick = () => { clearPendingDiploAction(); setTool('inspect'); };
+  document.getElementById('resetCamBtn').onclick = () => resetCamera();
+  document.getElementById('closeInspBtn').onclick = () => document.getElementById('inspectorPanel').classList.remove('visible');
+
+  document.getElementById('inspPlayAsBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    gameMode = 'player';
+    playerNationId = selectedNationId;
+    showToast(`Now playing as ${nations[selectedNationId].name}`);
+  };
+  document.getElementById('inspAiToggleBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    nations[selectedNationId].aiEnabled = !nations[selectedNationId].aiEnabled;
+    updateInspector();
+  };
+  document.getElementById('inspWarBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    setTool('war');
+    beginDiploTargetSelection('war', selectedNationId);
+  };
+  document.getElementById('inspPeaceBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    const n = nations[selectedNationId];
+    for (const eId of Array.from(n.enemies)) makePeace(selectedNationId, eId);
+    updateInspector();
+  };
+  document.getElementById('inspAllyBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    setTool('ally');
+    beginDiploTargetSelection('ally', selectedNationId);
+  };
+  document.getElementById('inspPuppetBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    const lord = (gameMode === 'player' && playerNationId >= 0 && playerNationId !== selectedNationId)
+      ? playerNationId
+      : nations.find(n => n.alive && n.id !== selectedNationId)?.id;
+    if (lord >= 0) makePuppet(lord, selectedNationId);
+  };
+  document.getElementById('inspRecruitBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    const n = nations[selectedNationId];
+    const spawnProv = findFrontlineSpawnCity(n.id);
+    if (spawnProv >= 0) {
+      divisions.push({
+        id: Date.now(), owner: n.id, provId: spawnProv,
+        x: provCx[spawnProv], y: provCy[spawnProv],
+        renderX: provCx[spawnProv], renderY: provCy[spawnProv],
+        pulsePhase: 0, troopsK: 120, anchorIndex: divisions.length, stuckTicks: 0,
+        role: 'front', name: 'Mobilized Corps'
+      });
+      rebuildFrontlineClusters();
+      updateInspector();
+      showNewspaper(`${n.name} ПРОВОДИТ ВОЛНУ МОБИЛИЗАЦИИ!`, `Держава ${n.name} развернула резервы (+120k войск) в прифронтовом городе для усиления наступления.`, 'MOBILIZATION', true);
+    }
+  };
+  document.getElementById('inspRevoltBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    const n = nations[selectedNationId];
+    const other = nations.find(o => o.alive && o.id !== n.id);
+    if (other && n.provCount > 15) {
+      let flipped = 0;
+      for (let i = 0; i < provCount && flipped < Math.floor(n.provCount * 0.22); i++) {
+        if (provOwner[i] === n.id && i !== n.capitalProvId) { provOwner[i] = other.id; flipped++; }
+      }
+      recalcNationStats();
+      polDirty = true;
+      showToast(`Revolt broke out in ${n.name}!`);
+    }
+  };
+
+  document.getElementById('menuSettingsBtn').onclick = () => document.getElementById('settingsModal').classList.add('open');
+  document.getElementById('hudSettingsBtn').onclick = () => document.getElementById('settingsModal').classList.add('open');
+  document.getElementById('closeSettingsBtn').onclick = () => document.getElementById('settingsModal').classList.remove('open');
+
+  document.getElementById('langEnBtn').onclick = () => applyLanguage('en');
+  document.getElementById('langRuBtn').onclick = () => applyLanguage('ru');
+
+  document.getElementById('dateModeDaysBtn').onclick = () => {
+    dateStepMode = 'days';
+    document.getElementById('dateModeDaysBtn').classList.add('active');
+    document.getElementById('dateModeMonthsBtn').classList.remove('active');
+    updateAllUI();
+  };
+  document.getElementById('dateModeMonthsBtn').onclick = () => {
+    dateStepMode = 'months';
+    document.getElementById('dateModeMonthsBtn').classList.add('active');
+    document.getElementById('dateModeDaysBtn').classList.remove('active');
+    updateAllUI();
+  };
+
+  document.getElementById('settingsDensitySlider').oninput = (e) => {
+    targetProvDensity = parseInt(e.target.value, 10);
+    document.getElementById('settingsDensityVal').textContent = targetProvDensity.toLocaleString();
+  };
+  document.getElementById('rebuildMeshBtn').onclick = () => {
+    document.getElementById('settingsModal').classList.remove('open');
+    startNewCampaign();
+  };
+
+  document.getElementById('capRelocSlider').oninput = (e) => {
+    maxCapitalRelocations = parseInt(e.target.value, 10);
+    document.getElementById('capRelocVal').textContent = maxCapitalRelocations;
+    updateInspector();
+  };
+
+  document.getElementById('fightToCapBtn').onclick = () => {
+    fightUntilCapitulation = !fightUntilCapitulation;
+    const btn = document.getElementById('fightToCapBtn');
+    btn.textContent = fightUntilCapitulation ? 'ON' : 'OFF';
+    btn.className = fightUntilCapitulation ? 'btn btn-sm btn-success' : 'btn btn-sm btn-danger';
+  };
+
+  document.getElementById('applyUrlBtn').onclick = () => {
+    const url = document.getElementById('europeUrlInput').value;
+    loadMapImage(url).then(() => { polDirty = true; showToast('Updated Europe map URL!'); });
+  };
+
+  function handleResize() {
+    mainCanvas.width = window.innerWidth;
+    mainCanvas.height = window.innerHeight;
+  }
+  window.addEventListener('resize', handleResize);
+
+  function gameLoop() {
+    if (isRunning && provCount > 0) {
+      simFrameCounter++;
+      // Pace 1x so days & division movements feel deliberate and smooth rather than hyper-fast
+      if (simFrameCounter % 3 === 0) {
+        for (let s = 0; s < simSpeed; s++) stepSimulation();
+      }
+    }
+    if (provCount > 0) drawFrame();
+    requestAnimationFrame(gameLoop);
+  }
+
+  window.onload = () => {
+    handleResize();
+    loadAccountDB();
+    checkAutoSaveAvailable();
+    renderSavedMapsList();
+    applyLanguage('en');
+    generateFallbackSatellite('europe');
+    gameLoop();
+  };
+})();
+</script>
+</body>
+</html>
