@@ -446,6 +446,20 @@
         </div>
       </div>
 
+      <div class="card-box">
+        <div class="section-lbl">4. Historical Alliances &amp; Blocs</div>
+        <div class="choice-grid">
+          <div class="choice-tile selected" data-hist-ally="1">
+            <div class="t-head">Historical Blocs: ON</div>
+            <div class="t-desc">Start with era-accurate alliances (NATO, Axis, Entente, Coalitions)</div>
+          </div>
+          <div class="choice-tile" data-hist-ally="0">
+            <div class="t-head">Free-For-All: OFF</div>
+            <div class="t-desc">Every sovereign nation starts independent</div>
+          </div>
+        </div>
+      </div>
+
       <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
         <button class="btn btn-primary" id="startCampaignBtn" style="flex:1;padding:11px;font-size:13px;" data-i18n="launchGame">
           Launch Campaign
@@ -526,6 +540,7 @@
 
   <div class="panel bar-group">
     <button class="btn btn-sm active" id="viewPolBtn" data-i18n="political">Political</button>
+    <button class="btn btn-sm" id="viewAllyBtn">Alliances</button>
     <button class="btn btn-sm" id="viewSatBtn" data-i18n="satellite">Terrain</button>
     <button class="btn btn-sm btn-success" id="allAiBtn" data-i18n="allAiOn">AI Diplomacy: ON</button>
     <button class="btn btn-sm" id="soundToggleBtn">Audio: ON</button>
@@ -624,6 +639,7 @@
 
   <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:6px;">
     <button class="btn btn-sm btn-gold" id="inspAllyBtn" style="flex:1;">Alliance</button>
+    <button class="btn btn-sm btn-danger" id="inspBreakAllyBtn" style="flex:1;display:none;">Leave Alliance</button>
     <button class="btn btn-sm" id="inspPuppetBtn" style="flex:1;">Subjugate (Puppet)</button>
   </div>
 
@@ -632,6 +648,9 @@
     <button class="btn btn-sm" id="inspRevoltBtn" style="flex:1;">Trigger Revolt</button>
   </div>
 
+  <div id="inspAllianceBlocRow" style="font-size:11px;color:#93c5fd;margin-bottom:3px;display:none;">
+    <strong>Alliance Bloc:</strong> <span id="inspAllianceBlocName">None</span>
+  </div>
   <div id="inspOverlordRow" style="font-size:11px;color:#fde68a;margin-bottom:3px;display:none;">
     <strong>Overlord:</strong> <span id="inspOverlordName">None</span>
   </div>
@@ -1785,10 +1804,13 @@
   let playerAutoFront = true;
   let diplomacyAiEnabled = true;
   let autoGazetteEnabled = true;
+  let historicalAlliancesEnabled = true;
   let maxCapitalRelocations = 2;
 
   let pendingDiploAction = null;
   let warTypes = new Map();
+  let alliances = []; // { id, name, hex, rgb, leaderId, members: Set<number> }
+  let lastRenderFrameMs = performance.now();
 
   let nations = [];
   let cities = [];
@@ -1827,194 +1849,214 @@
   const polImgData = polCtx.createImageData(GRID_W, GRID_H);
   let polDirty = true;
 
-  const glCanvas = document.createElement('canvas');
-  glCanvas.width = GRID_W;
-  glCanvas.height = GRID_H;
-  const gl = glCanvas.getContext('webgl', { alpha: false, antialias: false, preserveDrawingBuffer: true });
-  let glState = null;
+  // WebGL GPU-accelerated political map layer (with automatic 2D fallback)
+  const OWNER_TEX_W = 1024;
+  let glPolCanvas = null;
+  let gl = null;
+  let glProgram = null;
+  let glProvTex = null;
+  let glSatTex = null;
+  let glOwnerTex = null;
+  let glOwnerTexH = 1;
+  let glOwnerBytes = null;
+  let glMeshUploaded = false;
 
   function initPoliticalWebGL() {
-    if (!gl) return false;
-    const vsSrc = `
-      attribute vec2 aPos;
-      varying vec2 vUv;
-      void main() {
-        vUv = aPos * 0.5 + 0.5;
-        vUv.y = 1.0 - vUv.y;
-        gl_Position = vec4(aPos, 0.0, 1.0);
-      }
-    `;
-    const fsSrc = `
-      precision highp float;
-      varying vec2 vUv;
-      uniform sampler2D uCellTex;
-      uniform sampler2D uSatTex;
-      uniform sampler2D uOwnerTex;
-      uniform vec2 uGridSize;
-      uniform float uOwnerTexH;
+    if (gl !== null) return !!glProgram;
+    try {
+      glPolCanvas = document.createElement('canvas');
+      glPolCanvas.width = GRID_W;
+      glPolCanvas.height = GRID_H;
+      gl = glPolCanvas.getContext('webgl', { antialias: false, alpha: false, preserveDrawingBuffer: true });
+      if (!gl) return false;
 
-      int decodeProvId(vec3 rgb) {
-        int r = int(floor(rgb.r * 255.0 + 0.5));
-        int g = int(floor(rgb.g * 255.0 + 0.5));
-        int b = int(floor(rgb.b * 255.0 + 0.5));
-        return r + g * 256 + b * 65536 - 1;
-      }
-
-      vec4 fetchOwnerColor(int pid) {
-        if (pid < 0) return vec4(0.0);
-        float fPid = float(pid);
-        float row = floor(fPid / 1024.0);
-        float col = mod(fPid, 1024.0);
-        vec2 uv = vec2((col + 0.5) / 1024.0, (row + 0.5) / uOwnerTexH);
-        return texture2D(uOwnerTex, uv);
-      }
-
-      void main() {
-        vec3 sat = texture2D(uSatTex, vUv).rgb;
-        vec3 cellEnc = texture2D(uCellTex, vUv).rgb;
-        int pid = decodeProvId(cellEnc);
-        if (pid < 0) {
-          gl_FragColor = vec4(sat, 1.0);
-          return;
+      const vsSrc = `
+        attribute vec2 aPos;
+        varying vec2 vUv;
+        void main() {
+          vUv = vec2((aPos.x + 1.0) * 0.5, (1.0 - aPos.y) * 0.5);
+          gl_Position = vec4(aPos, 0.0, 1.0);
         }
-        vec4 own = fetchOwnerColor(pid);
-        if (own.a < 0.5) {
-          gl_FragColor = vec4(sat, 1.0);
-          return;
-        }
-        vec2 texel = 1.0 / uGridSize;
-        int pidR = decodeProvId(texture2D(uCellTex, vUv + vec2(texel.x, 0.0)).rgb);
-        int pidD = decodeProvId(texture2D(uCellTex, vUv + vec2(0.0, texel.y)).rgb);
-        vec4 ownR = fetchOwnerColor(pidR);
-        vec4 ownD = fetchOwnerColor(pidD);
+      `;
 
-        bool isNationBorder = (pidR >= 0 && ownR.a > 0.5 && distance(own.rgb, ownR.rgb) > 0.01) ||
-                              (pidD >= 0 && ownD.a > 0.5 && distance(own.rgb, ownD.rgb) > 0.01);
-        if (isNationBorder) {
-          gl_FragColor = vec4(own.rgb * 0.32, 1.0);
-          return;
+      const fsSrc = `
+        precision highp float;
+        varying vec2 vUv;
+        uniform sampler2D uProvTex;
+        uniform sampler2D uSatTex;
+        uniform sampler2D uOwnerTex;
+        uniform vec2 uGridSize;
+        uniform vec2 uOwnerTexSize;
+
+        vec4 fetchOwnerColor(vec3 enc) {
+          float id = floor(enc.r * 255.0 + 0.5)
+                   + floor(enc.g * 255.0 + 0.5) * 256.0
+                   + floor(enc.b * 255.0 + 0.5) * 65536.0;
+          if (id >= 16777214.0) return vec4(0.0, 0.0, 0.0, 0.0);
+          float ox = mod(id, uOwnerTexSize.x) + 0.5;
+          float oy = floor(id / uOwnerTexSize.x) + 0.5;
+          return texture2D(uOwnerTex, vec2(ox / uOwnerTexSize.x, oy / uOwnerTexSize.y));
         }
-        bool isMicroBorder = (pidR >= 0 && pidR != pid) || (pidD >= 0 && pidD != pid);
-        float microDim = isMicroBorder ? 0.93 : 1.0;
-        vec3 col = mix(sat, own.rgb, 0.62) * microDim;
-        gl_FragColor = vec4(col, 1.0);
+
+        void main() {
+          vec4 sat = texture2D(uSatTex, vUv);
+          vec4 pCell = texture2D(uProvTex, vUv);
+          vec4 own = fetchOwnerColor(pCell.rgb);
+          if (own.a < 0.5) {
+            gl_FragColor = vec4(sat.rgb, 1.0);
+            return;
+          }
+
+          bool isMicroBorder = pCell.a > 0.5;
+          bool isNationBorder = false;
+          if (isMicroBorder) {
+            vec2 stepX = vec2(1.0 / uGridSize.x, 0.0);
+            vec2 stepY = vec2(0.0, 1.0 / uGridSize.y);
+            vec4 pR = texture2D(uProvTex, min(vUv + stepX, vec2(1.0)));
+            vec4 pD = texture2D(uProvTex, min(vUv + stepY, vec2(1.0)));
+            if (pR.rgb != pCell.rgb) {
+              vec4 ownR = fetchOwnerColor(pR.rgb);
+              if (ownR.a < 0.5 || ownR.rgb != own.rgb) isNationBorder = true;
+            }
+            if (!isNationBorder && pD.rgb != pCell.rgb) {
+              vec4 ownD = fetchOwnerColor(pD.rgb);
+              if (ownD.a < 0.5 || ownD.rgb != own.rgb) isNationBorder = true;
+            }
+          }
+
+          if (isNationBorder) {
+            gl_FragColor = vec4(own.rgb * 0.32, 1.0);
+          } else {
+            float microDim = isMicroBorder ? 0.93 : 1.0;
+            vec3 blended = mix(sat.rgb, own.rgb, 0.62) * microDim;
+            gl_FragColor = vec4(blended, 1.0);
+          }
+        }
+      `;
+
+      const compile = (type, src) => {
+        const sh = gl.createShader(type);
+        gl.shaderSource(sh, src);
+        gl.compileShader(sh);
+        if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) {
+          gl.deleteShader(sh);
+          return null;
+        }
+        return sh;
+      };
+
+      const vs = compile(gl.VERTEX_SHADER, vsSrc);
+      const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+      if (!vs || !fs) return false;
+
+      glProgram = gl.createProgram();
+      gl.attachShader(glProgram, vs);
+      gl.attachShader(glProgram, fs);
+      gl.linkProgram(glProgram);
+      if (!gl.getProgramParameter(glProgram, gl.LINK_STATUS)) {
+        glProgram = null;
+        return false;
       }
-    `;
 
-    const compile = (type, src) => {
-      const sh = gl.createShader(type);
-      gl.shaderSource(sh, src);
-      gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) return null;
-      return sh;
-    };
-    const vs = compile(gl.VERTEX_SHADER, vsSrc);
-    const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
-    if (!vs || !fs) return false;
+      gl.useProgram(glProgram);
+      const quadBuf = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, quadBuf);
+      gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      const aPos = gl.getAttribLocation(glProgram, 'aPos');
+      gl.enableVertexAttribArray(aPos);
+      gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
 
-    const prog = gl.createProgram();
-    gl.attachShader(prog, vs);
-    gl.attachShader(prog, fs);
-    gl.linkProgram(prog);
-    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
+      const makeNearestTex = (unit) => {
+        const tex = gl.createTexture();
+        gl.activeTexture(gl.TEXTURE0 + unit);
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+        return tex;
+      };
 
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+      glProvTex = makeNearestTex(0);
+      glSatTex = makeNearestTex(1);
+      glOwnerTex = makeNearestTex(2);
 
-    const makeTex = () => {
-      const t = gl.createTexture();
-      gl.bindTexture(gl.TEXTURE_2D, t);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-      return t;
-    };
-
-    glState = {
-      prog,
-      buf,
-      aPos: gl.getAttribLocation(prog, 'aPos'),
-      uCellTex: gl.getUniformLocation(prog, 'uCellTex'),
-      uSatTex: gl.getUniformLocation(prog, 'uSatTex'),
-      uOwnerTex: gl.getUniformLocation(prog, 'uOwnerTex'),
-      uGridSize: gl.getUniformLocation(prog, 'uGridSize'),
-      uOwnerTexH: gl.getUniformLocation(prog, 'uOwnerTexH'),
-      cellTex: makeTex(),
-      satTex: makeTex(),
-      ownerTex: makeTex(),
-      ownerTexH: 1,
-      ownerBuf: null
-    };
-    return true;
+      gl.uniform1i(gl.getUniformLocation(glProgram, 'uProvTex'), 0);
+      gl.uniform1i(gl.getUniformLocation(glProgram, 'uSatTex'), 1);
+      gl.uniform1i(gl.getUniformLocation(glProgram, 'uOwnerTex'), 2);
+      gl.uniform2f(gl.getUniformLocation(glProgram, 'uGridSize'), GRID_W, GRID_H);
+      return true;
+    } catch (_) {
+      glProgram = null;
+      return false;
+    }
   }
 
   function uploadStaticMeshToWebGL() {
-    if (!gl && !glState) return;
-    if (!glState && !initPoliticalWebGL()) return;
-
-    const cellRgb = new Uint8Array(TOTAL_CELLS * 3);
+    if (!initPoliticalWebGL() || provCount <= 0) return;
+    const packed = new Uint8Array(TOTAL_CELLS * 4);
     for (let i = 0; i < TOTAL_CELLS; i++) {
-      const val = landMask[i] && cellProvId[i] >= 0 ? (cellProvId[i] + 1) : 0;
-      const p = i * 3;
-      cellRgb[p] = val & 255;
-      cellRgb[p + 1] = (val >> 8) & 255;
-      cellRgb[p + 2] = (val >> 16) & 255;
+      const p = i * 4;
+      const pid = landMask[i] ? cellProvId[i] : -1;
+      if (pid < 0) {
+        packed[p] = 255;
+        packed[p + 1] = 255;
+        packed[p + 2] = 255;
+        packed[p + 3] = 0;
+      } else {
+        packed[p] = pid & 255;
+        packed[p + 1] = (pid >> 8) & 255;
+        packed[p + 2] = (pid >> 16) & 255;
+        packed[p + 3] = borderMask[i] ? 255 : 0;
+      }
     }
 
-    gl.bindTexture(gl.TEXTURE_2D, glState.cellTex);
-    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, GRID_W, GRID_H, 0, gl.RGB, gl.UNSIGNED_BYTE, cellRgb);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, glProvTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, GRID_W, GRID_H, 0, gl.RGBA, gl.UNSIGNED_BYTE, packed);
 
-    gl.bindTexture(gl.TEXTURE_2D, glState.satTex);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, glSatTex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, satCanvas);
 
-    const rows = Math.max(1, Math.ceil((provCount + 1) / 1024));
-    glState.ownerTexH = rows;
-    glState.ownerBuf = new Uint8Array(1024 * rows * 4);
+    glOwnerTexH = Math.max(1, Math.ceil((provCount + 2) / OWNER_TEX_W));
+    glOwnerBytes = new Uint8Array(OWNER_TEX_W * glOwnerTexH * 4);
+    gl.useProgram(glProgram);
+    gl.uniform2f(gl.getUniformLocation(glProgram, 'uOwnerTexSize'), OWNER_TEX_W, glOwnerTexH);
+    glMeshUploaded = true;
+    polDirty = true;
   }
 
   function renderPoliticalWebGL() {
-    if (!glState || !glState.ownerBuf) return false;
-    const buf = glState.ownerBuf;
+    if (!glMeshUploaded || !glProgram || !glOwnerBytes) return false;
     const nLen = nations.length;
+    const isAllyView = mapMode === 'alliances';
     for (let p = 0; p < provCount; p++) {
-      const o = provOwner[p];
       const idx = p * 4;
+      const o = provOwner[p];
       if (o >= 0 && o < nLen) {
-        const rgb = nations[o].rgb;
-        buf[idx] = rgb[0];
-        buf[idx + 1] = rgb[1];
-        buf[idx + 2] = rgb[2];
-        buf[idx + 3] = 255;
+        let rgb = nations[o].rgb;
+        if (isAllyView) {
+          const bloc = getEffectiveAllianceForNation(o);
+          if (bloc) rgb = bloc.rgb;
+        }
+        glOwnerBytes[idx] = rgb[0];
+        glOwnerBytes[idx + 1] = rgb[1];
+        glOwnerBytes[idx + 2] = rgb[2];
+        glOwnerBytes[idx + 3] = 255;
       } else {
-        buf[idx + 3] = 0;
+        glOwnerBytes[idx] = 0;
+        glOwnerBytes[idx + 1] = 0;
+        glOwnerBytes[idx + 2] = 0;
+        glOwnerBytes[idx + 3] = 0;
       }
     }
 
     gl.viewport(0, 0, GRID_W, GRID_H);
-    gl.useProgram(glState.prog);
-
-    gl.activeTexture(gl.TEXTURE0);
-    gl.bindTexture(gl.TEXTURE_2D, glState.cellTex);
-    gl.uniform1i(glState.uCellTex, 0);
-
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, glState.satTex);
-    gl.uniform1i(glState.uSatTex, 1);
-
+    gl.useProgram(glProgram);
     gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, glState.ownerTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1024, glState.ownerTexH, 0, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-    gl.uniform1i(glState.uOwnerTex, 2);
-
-    gl.uniform2f(glState.uGridSize, GRID_W, GRID_H);
-    gl.uniform1f(glState.uOwnerTexH, glState.ownerTexH);
-
-    gl.bindBuffer(gl.ARRAY_BUFFER, glState.buf);
-    gl.enableVertexAttribArray(glState.aPos);
-    gl.vertexAttribPointer(glState.aPos, 2, gl.FLOAT, false, 0, 0);
+    gl.bindTexture(gl.TEXTURE_2D, glOwnerTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, OWNER_TEX_W, glOwnerTexH, 0, gl.RGBA, gl.UNSIGNED_BYTE, glOwnerBytes);
     gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
     polDirty = false;
     return true;
@@ -2023,576 +2065,102 @@
   const cam = { x: 0, y: 0, scale: 1 };
 
   // ============================================================================
-  // 10. DIVISIONS (VERSION "RODO" — INDIVIDUAL PATHFINDING & 25% NAVAL QUOTA)
+  // 6. TERRAIN, MEANDERING RIVERS & GEOJSON FETCHING
   // ============================================================================
-  function rebuildArmyDivisionsAndFronts() {
-    divisions = [];
-    let divId = 1;
+  const GEOJSON_ERA_URLS = {
+    2026: [
+      'https://raw.githubusercontent.com/datasets/geo-countries/master/data/countries.geojson',
+      'https://raw.githubusercontent.com/aourednik/historical-basemaps/master/geojson/world_2010.geojson'
+    ],
+    1938: [
+      'https://raw.githubusercontent.com/aourednik/historical-basemaps/master/geojson/world_1938.geojson',
+      'https://raw.githubusercontent.com/0W0rld/game/refs/heads/main/world_1936_cshapesu.json'
+    ],
+    1912: [
+      'https://raw.githubusercontent.com/aourednik/historical-basemaps/master/geojson/world_1914.geojson'
+    ],
+    1800: [
+      'https://raw.githubusercontent.com/aourednik/historical-basemaps/master/geojson/world_1800.geojson'
+    ]
+  };
 
-    for (let nId = 0; nId < nations.length; nId++) {
-      const n = nations[nId];
-      if (!n.alive || n.provCount === 0) continue;
-
-      const owned = [];
-      for (let i = 0; i < provCount; i++) if (provArea[i] > 0 && provOwner[i] === nId) owned.push(i);
-      if (owned.length === 0) continue;
-
-      const targetDivs = clamp(Math.round(n.armyK / 24), 4, 48);
-      const perDivK = Math.max(25, Math.round(n.armyK / targetDivs));
-      const step = Math.max(1, Math.floor(owned.length / targetDivs));
-
-      for (let d = 0; d < targetDivs; d++) {
-        const pid = (d === 0 && n.capitalProvId >= 0 && provOwner[n.capitalProvId] === nId)
-          ? n.capitalProvId
-          : owned[Math.min(owned.length - 1, d * step)];
-        divisions.push({
-          id: divId++,
-          owner: nId,
-          provId: pid,
-          x: provCx[pid],
-          y: provCy[pid],
-          renderX: provCx[pid],
-          renderY: provCy[pid],
-          targetX: provCx[pid],
-          targetY: provCy[pid],
-          spawnAlpha: 1,
-          troopsK: perDivK,
-          maxTroopsK: perDivK,
-          org: 100,
-          atSea: false,
-          seaTargetProv: -1,
-          seaTicks: 0,
-          landCooldown: 0,
-          navalPrep: 0,
-          inCombat: false,
-          retreatCooldown: 0,
-          isDeploying: false,
-          stuckTicks: 0
-        });
+  async function fetchGeoJSONForKey(key) {
+    if (geoJsonCache[key]) return geoJsonCache[key];
+    const urls = GEOJSON_ERA_URLS[key] || GEOJSON_ERA_URLS[2026];
+    let lastError = null;
+    for (let i = 0; i < urls.length; i++) {
+      try {
+        const res = await fetch(urls[i]);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const rawText = await res.text();
+        if (!rawText || rawText.trim().length < 2 || rawText.startsWith('version https://git-lfs')) {
+          throw new Error('Invalid GeoJSON payload');
+        }
+        const data = JSON.parse(rawText);
+        if (!data || !Array.isArray(data.features) || data.features.length === 0) {
+          throw new Error('Empty GeoJSON features');
+        }
+        geoJsonCache[key] = data;
+        return data;
+      } catch (err) {
+        lastError = err;
       }
     }
-    rebuildFrontlineClusters();
+    throw lastError || new Error(`GeoJSON unavailable for ${key}`);
   }
 
-  function isDivisionEncircled(div) {
-    if (div.atSea) return false;
-    const n = nations[div.owner];
-    if (!n || n.capitalProvId < 0) return true;
-    if (provOwner[div.provId] !== div.owner) return true;
-
-    const capX = provCx[n.capitalProvId], capY = provCy[n.capitalProvId];
-    let enemyBlocks = 0;
-    for (let s = 1; s < 6; s++) {
-      const t = s / 6;
-      const sx = clamp(Math.round(lerp(div.x, capX, t)), 0, GRID_W - 1);
-      const sy = clamp(Math.round(lerp(div.y, capY, t)), 0, GRID_H - 1);
-      const cell = sy * GRID_W + sx;
-      if (!landMask[cell]) continue;
-      const pid = cellProvId[cell];
-      if (pid >= 0) {
-        const o = provOwner[pid];
-        if (o >= 0 && o !== div.owner && !n.allies.has(o)) enemyBlocks++;
-      }
-    }
-    return enemyBlocks >= 2;
+  function hash2(x, y) {
+    let n = Math.imul(x, 374761393) + Math.imul(y, 668265263);
+    n = (n ^ (n >>> 13)) * 1274126177;
+    return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
   }
 
-  function snapDivisionsToFrontlineOnWar(nId) {
-    const slots = buildOrderedFrontSlotsForNation(nId);
-    if (slots.length === 0) return;
-    const myDivs = divisions.filter(d => d.owner === nId);
-    for (let i = 0; i < myDivs.length; i++) {
-      const d = myDivs[i];
-      const slotIdx = Math.min(slots.length - 1, Math.floor(((i + 0.5) / Math.max(1, myDivs.length)) * slots.length));
-      const slot = slots[slotIdx];
-      const homeBorderProv = findNearestOwnedProv(nId, slot.x, slot.y);
-      if (homeBorderProv >= 0) {
-        d.provId = homeBorderProv;
-        d.x = provCx[homeBorderProv];
-        d.y = provCy[homeBorderProv];
-        d.renderX = d.x;
-        d.renderY = d.y;
-        d.spawnAlpha = 0.05;
-        d.targetX = slot.x;
-        d.targetY = slot.y;
-        d.atSea = false;
-        d.navalPrep = 0;
-      }
-    }
+  function valueNoise(x, y) {
+    const ix = Math.floor(x), iy = Math.floor(y);
+    const fx = x - ix, fy = y - iy;
+    const ux = fx * fx * (3 - 2 * fx);
+    const uy = fy * fy * (3 - 2 * fy);
+    const a = hash2(ix, iy), b = hash2(ix + 1, iy);
+    const c = hash2(ix, iy + 1), d = hash2(ix + 1, iy + 1);
+    return a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy;
   }
 
-  function buildOrderedFrontSlotsForNation(nId) {
-    const n = nations[nId];
-    if (!n || n.enemies.size === 0) return [];
-
-    const rawSlots = [];
-    const step = provCount > 450000 ? 3 : (provCount > 200000 ? 2 : 1);
-    for (let i = 0; i < provCount; i += step) {
-      if (provArea[i] === 0) continue;
-      const o = provOwner[i];
-      if (!n.enemies.has(o)) continue;
-
-      let touchesFriendly = false;
-      const s = provAdjOffset[i], e = provAdjOffset[i + 1];
-      for (let k = s; k < e; k++) {
-        const nbO = provOwner[provAdjList[k]];
-        if (nbO === nId || n.allies.has(nbO)) { touchesFriendly = true; break; }
-      }
-      if (!touchesFriendly) continue;
-
-      rawSlots.push({ provId: i, x: provCx[i], y: provCy[i] });
-    }
-
-    if (rawSlots.length <= 1) return rawSlots;
-
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
-    for (let i = 0; i < rawSlots.length; i++) {
-      const p = rawSlots[i];
-      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
-      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
-    }
-    const spanX = maxX - minX, spanY = maxY - minY;
-    if (spanX >= spanY) rawSlots.sort((a, b) => (a.x - b.x) || (a.y - b.y));
-    else rawSlots.sort((a, b) => (a.y - b.y) || (a.x - b.x));
-    return rawSlots;
+  function fbm(x, y) {
+    return valueNoise(x, y) * 0.55 + valueNoise(x * 2.1, y * 2.1) * 0.30 + valueNoise(x * 4.3, y * 4.3) * 0.15;
   }
 
-  function pickBroadLandingZone(ownerId, fromX, fromY) {
-    const n = nations[ownerId];
-    if (!n || n.enemies.size === 0) return -1;
-
-    let bestProv = -1;
-    let bestScore = Infinity;
-    const step = provCount > 450000 ? 3 : (provCount > 200000 ? 2 : 1);
-
-    for (let i = 0; i < provCount; i += step) {
-      if (provArea[i] === 0) continue;
-      if (!n.enemies.has(provOwner[i])) continue;
-
-      const px = Math.round(provCx[i]);
-      const py = Math.round(provCy[i]);
-      let landNeighbors = 0;
-      let waterNeighbors = 0;
-      for (let dy = -2; dy <= 2; dy++) {
-        for (let dx = -2; dx <= 2; dx++) {
-          const sx = clamp(px + dx, 0, GRID_W - 1);
-          const sy = clamp(py + dy, 0, GRID_H - 1);
-          if (landMask[sy * GRID_W + sx]) landNeighbors++;
-          else waterNeighbors++;
-        }
-      }
-      if (waterNeighbors === 0) continue;
-
-      const dist = Math.hypot(provCx[i] - fromX, provCy[i] - fromY);
-      const tinyPenalty = landNeighbors < 8 ? 35 : 0;
-      const score = dist + tinyPenalty;
-      if (score < bestScore) {
-        bestScore = score;
-        bestProv = i;
+  function subdivideMeanderingRiver(waypointsLonLat) {
+    const out = [];
+    for (let i = 0; i < waypointsLonLat.length - 1; i++) {
+      const [lon1, lat1] = waypointsLonLat[i];
+      const [lon2, lat2] = waypointsLonLat[i + 1];
+      const steps = 6;
+      const dx = lon2 - lon1, dy = lat2 - lat1;
+      const len = Math.hypot(dx, dy) || 1;
+      const nx = -dy / len, ny = dx / len;
+      for (let s = 0; s < steps; s++) {
+        const t = s / steps;
+        const wiggle = Math.sin(t * Math.PI) * (fbm(lon1 * 0.8 + i * 3.1, lat1 * 0.8 + s * 1.7) - 0.5) * 0.52;
+        out.push([lon1 + dx * t + nx * wiggle, lat1 + dy * t + ny * wiggle]);
       }
     }
-    return bestProv;
+    out.push(waypointsLonLat[waypointsLonLat.length - 1]);
+    return out;
   }
 
-  function pickFrontlineTargetForDivision(div, orderedIdx, totalOwnedDivs, frontSlots, seaQuotaState) {
-    const n = nations[div.owner];
-    if (!n || n.enemies.size === 0) return -1;
-
-    if (div.atSea && div.seaTargetProv >= 0 && n.enemies.has(provOwner[div.seaTargetProv])) {
-      return div.seaTargetProv;
-    }
-
-    const hasIslandOrOverseasEnemy = frontSlots.length <= 8;
-
-    if (frontSlots.length > 0 && !(hasIslandOrOverseasEnemy && orderedIdx % 2 === 1)) {
-      div.atSea = false;
-      div.seaTargetProv = -1;
-
-      const share = (orderedIdx + 0.5) / Math.max(1, totalOwnedDivs);
-      let slotIdx = Math.min(frontSlots.length - 1, Math.floor(share * frontSlots.length));
-      if (n.tactic === 'center') {
-        const mid = Math.floor(frontSlots.length * 0.5);
-        slotIdx = Math.round(lerp(slotIdx, mid, 0.55));
-      }
-      const assignedSlot = frontSlots[slotIdx];
-      const curStart = provAdjOffset[div.provId];
-      const curEnd = provAdjOffset[div.provId + 1];
-      let bestAdjEnemy = -1;
-      let bestAdjDist = Infinity;
-      for (let k = curStart; k < curEnd; k++) {
-        const nb = provAdjList[k];
-        if (provArea[nb] > 0 && n.enemies.has(provOwner[nb])) {
-          const d = Math.hypot(provCx[nb] - assignedSlot.x, provCy[nb] - assignedSlot.y);
-          if (d < bestAdjDist) { bestAdjDist = d; bestAdjEnemy = nb; }
-        }
-      }
-      if (bestAdjEnemy >= 0) {
-        div.isDeploying = false;
-        return bestAdjEnemy;
-      }
-
-      const homeApproachProv = findNearestOwnedProv(div.owner, assignedSlot.x, assignedSlot.y);
-      if (homeApproachProv >= 0 && homeApproachProv !== div.provId) {
-        div.isDeploying = true;
-        return homeApproachProv;
-      }
-      div.isDeploying = false;
-      return assignedSlot.provId;
-    }
-
-    if ((div.landCooldown || 0) > 0) return -1;
-    if (seaQuotaState && (seaQuotaState.used >= seaQuotaState.limit || div.provId === n.capitalProvId)) return -1;
-    div.isDeploying = false;
-    const landingProv = pickBroadLandingZone(div.owner, div.x, div.y);
-    if (landingProv < 0) return -1;
-
-    if (seaQuotaState) seaQuotaState.used++;
-    div.atSea = true;
-    div.seaTargetProv = landingProv;
-    div.seaTicks = 0;
-    return landingProv;
-  }
-
-  function rebuildFrontlineClusters() {
-    frontlineGroups = [];
-    const totalByNation = new Float64Array(nations.length);
-    for (const d of divisions) if (nations[d.owner]?.alive) totalByNation[d.owner] += d.troopsK;
-    for (const n of nations) n.armyK = Math.round(totalByNation[n.id]);
-
-    for (let nId = 0; nId < nations.length; nId++) {
-      const n = nations[nId];
-      if (!n.alive || n.enemies.size === 0) continue;
-
-      for (const eId of n.enemies) {
-        const en = nations[eId];
-        if (!en || !en.alive) continue;
-
-        const frontDivs = [];
-        for (const d of divisions) {
-          if (d.owner !== nId) continue;
-          const distEn = Math.hypot(d.x - en.labelX, d.y - en.labelY);
-          const distOwn = Math.hypot(d.x - n.labelX, d.y - n.labelY);
-          if (distEn < distOwn * 1.85 || d.atSea) frontDivs.push(d);
-        }
-        if (frontDivs.length === 0) continue;
-
-        let fx = 0, fy = 0, troops = 0;
-        for (const d of frontDivs) { fx += d.x; fy += d.y; troops += d.troopsK; }
-        fx /= frontDivs.length;
-        fy /= frontDivs.length;
-
-        const angle = clamp(Math.atan2(en.labelY - fy, en.labelX - fx) + Math.PI * 0.5, -0.85, 0.85);
-        const arrows = [];
-        for (let i = 0; i < Math.min(6, frontDivs.length); i++) {
-          const d = frontDivs[Math.floor((i * frontDivs.length) / Math.min(6, frontDivs.length))];
-          if (d.targetX === undefined || d.targetY === undefined) continue;
-          const dx = d.targetX - d.x;
-          const dy = d.targetY - d.y;
-          const len = Math.hypot(dx, dy);
-          if (len > 4 && len < 75) {
-            const perpX = -dy / len;
-            const perpY = dx / len;
-            arrows.push({
-              x1: d.x,
-              y1: d.y,
-              cx: (d.x + d.targetX) * 0.5 + perpX * Math.min(6, len * 0.12),
-              cy: (d.y + d.targetY) * 0.5 + perpY * Math.min(6, len * 0.12),
-              x2: d.targetX,
-              y2: d.targetY
-            });
-          }
-        }
-
-        frontlineGroups.push({ owner: nId, enemy: eId, x: fx, y: fy, angle, troopsK: troops, arrows });
-      }
-    }
-  }
-
-  function retreatDivisionOneStep(div, threatX, threatY) {
-    div.org = clamp((div.org ?? 100) + 12, 20, 100);
-    div.retreatCooldown = 4;
-    div.inCombat = false;
-
-    const sAdj = provAdjOffset[div.provId], eAdj = provAdjOffset[div.provId + 1];
-    let bestRetreat = -1, bestDist = -1;
-    for (let k = sAdj; k < eAdj; k++) {
-      const nb = provAdjList[k];
-      if (provArea[nb] > 0 && provOwner[nb] === div.owner) {
-        const d = Math.hypot(provCx[nb] - threatX, provCy[nb] - threatY);
-        if (d > bestDist) { bestDist = d; bestRetreat = nb; }
-      }
-    }
-    if (bestRetreat >= 0) {
-      div.provId = bestRetreat;
-      div.x = provCx[bestRetreat];
-      div.y = provCy[bestRetreat];
-      div.targetX = div.x;
-      div.targetY = div.y;
-    }
-  }
-
-  function advanceDivisionToward(div, targetProv) {
-    const n = nations[div.owner];
-    if (!n || targetProv < 0) return;
-
-    div.inCombat = false;
-    if ((div.landCooldown || 0) > 0) div.landCooldown--;
-
-    if ((div.retreatCooldown || 0) > 0) {
-      div.retreatCooldown--;
-      div.org = Math.min(100, (div.org ?? 100) + 8);
-      return;
-    }
-
-    if (div.atSea) {
-      const tx = provCx[targetProv], ty = provCy[targetProv];
-      const dx = tx - div.x, dy = ty - div.y;
-      const dist = Math.hypot(dx, dy);
-      div.seaTicks = (div.seaTicks || 0) + 1;
-
-      if (dist < 2.2) {
-        if (n.enemies.has(provOwner[targetProv])) {
-          captureCircleAround(targetProv, div.owner, 3.2);
-          div.provId = targetProv;
-          div.x = tx;
-          div.y = ty;
-          div.targetX = tx;
-          div.targetY = ty;
-        } else {
-          const fallbackLand = findNearestOwnedProv(div.owner, tx, ty);
-          if (fallbackLand >= 0) {
-            div.provId = fallbackLand;
-            div.x = provCx[fallbackLand];
-            div.y = provCy[fallbackLand];
-          }
-        }
-        div.atSea = false;
-        div.seaTargetProv = -1;
-        div.seaTicks = 0;
-        div.landCooldown = 5;
-        return;
-      }
-
-      const stepLen = Math.min(dist, 2.1);
-      const nx = clamp(div.x + (dx / dist) * stepLen, 0, GRID_W - 1);
-      const ny = clamp(div.y + (dy / dist) * stepLen, 0, GRID_H - 1);
-      div.x = nx;
-      div.y = ny;
-      div.targetX = tx;
-      div.targetY = ty;
-
-      if (div.seaTicks >= 3) {
-        let enemyLandPid = -1;
-        let friendlyLandPid = -1;
-        const cx = Math.round(nx), cy = Math.round(ny);
-        for (let oy = -1; oy <= 1; oy++) {
-          for (let ox = -1; ox <= 1; ox++) {
-            const sx = clamp(cx + ox, 0, GRID_W - 1);
-            const sy = clamp(cy + oy, 0, GRID_H - 1);
-            const cIdx = sy * GRID_W + sx;
-            if (!landMask[cIdx]) continue;
-            const p = cellProvId[cIdx];
-            if (p < 0) continue;
-            if (n.enemies.has(provOwner[p])) enemyLandPid = p;
-            else if (dist < 6 && (provOwner[p] === div.owner || n.allies.has(provOwner[p]))) friendlyLandPid = p;
-          }
-        }
-
-        if (enemyLandPid >= 0) {
-          captureCircleAround(enemyLandPid, div.owner, 3.2);
-          div.atSea = false;
-          div.seaTargetProv = -1;
-          div.seaTicks = 0;
-          div.landCooldown = 5;
-          div.provId = enemyLandPid;
-          div.x = provCx[enemyLandPid];
-          div.y = provCy[enemyLandPid];
-          div.targetX = div.x;
-          div.targetY = div.y;
-          div.org = Math.max(50, (div.org ?? 100) - 8);
-          div.inCombat = true;
-        } else if (friendlyLandPid >= 0 && dist < 5) {
-          div.atSea = false;
-          div.seaTargetProv = -1;
-          div.seaTicks = 0;
-          div.landCooldown = 5;
-          div.provId = friendlyLandPid;
-          div.x = provCx[friendlyLandPid];
-          div.y = provCy[friendlyLandPid];
-          div.targetX = div.x;
-          div.targetY = div.y;
-        }
-      }
-      return;
-    }
-
-    let isDirectlyAdjacent = false;
-    const sAdj = provAdjOffset[div.provId], eAdj = provAdjOffset[div.provId + 1];
-    for (let k = sAdj; k < eAdj; k++) {
-      if (provAdjList[k] === targetProv) { isDirectlyAdjacent = true; break; }
-    }
-
-    let nextProv = -1;
-    if (isDirectlyAdjacent) {
-      nextProv = targetProv;
-      div.targetX = provCx[targetProv];
-      div.targetY = provCy[targetProv];
-    } else {
-      const tx = provCx[targetProv], ty = provCy[targetProv];
-      const dx = tx - div.x, dy = ty - div.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist < 1) return;
-
-      const combatSpeed = n.doc === 'blitz' ? 1.25 : (n.doc === 'network' ? 1.05 : 0.90);
-      const docSpeed = div.isDeploying ? 2.4 : combatSpeed;
-      const stepLen = Math.min(dist, docSpeed);
-      let nx = clamp(Math.round(div.x + (dx / dist) * stepLen), 0, GRID_W - 1);
-      let ny = clamp(Math.round(div.y + (dy / dist) * stepLen), 0, GRID_H - 1);
-      let cell = ny * GRID_W + nx;
-      div.targetX = tx;
-      div.targetY = ty;
-
-      if (!landMask[cell]) {
-        let bestNb = -1, bestNbDist = Infinity;
-        for (let k = sAdj; k < eAdj; k++) {
-          const nb = provAdjList[k];
-          if (provArea[nb] === 0) continue;
-          const nbO = provOwner[nb];
-          if (div.isDeploying && nbO !== div.owner && !n.allies.has(nbO)) continue;
-          const d = Math.hypot(provCx[nb] - tx, provCy[nb] - ty);
-          if (d < bestNbDist) { bestNbDist = d; bestNb = nb; }
-        }
-        if (bestNb >= 0 && (div.stuckTicks || 0) < 4) {
-          nextProv = bestNb;
-          div.stuckTicks = (div.stuckTicks || 0) + 1;
-        } else if ((div.landCooldown || 0) === 0) {
-          div.atSea = true;
-          div.seaTargetProv = targetProv;
-          div.seaTicks = 1;
-          div.stuckTicks = 0;
-          div.x = clamp(div.x + (dx / dist) * 1.8, 0, GRID_W - 1);
-          div.y = clamp(div.y + (dy / dist) * 1.8, 0, GRID_H - 1);
-          return;
-        } else {
-          return;
-        }
-      } else {
-        nextProv = cellProvId[cell];
-      }
-    }
-
-    if (nextProv < 0) return;
-    const nextOwner = provOwner[nextProv];
-    const encircled = isDivisionEncircled(div);
-
-    if (encircled) {
-      div.org = Math.max(0, (div.org ?? 100) - 14);
-      div.troopsK = Math.max(0, div.troopsK * 0.88);
-      if (div.org <= 5 || div.troopsK <= 8) {
-        divisions = divisions.filter(d => d.id !== div.id);
-        return;
-      }
-    } else {
-      div.org = Math.min(100, (div.org ?? 100) + 3.0);
-    }
-
-    if (nextOwner === div.owner || n.allies.has(nextOwner)) {
-      div.provId = nextProv;
-      div.x = provCx[nextProv];
-      div.y = provCy[nextProv];
-      div.stuckTicks = Math.max(0, (div.stuckTicks || 0) - 1);
-      return;
-    }
-
-    if (n.enemies.has(nextOwner)) {
-      let touchesFriendly = false;
-      const ns = provAdjOffset[nextProv], ne = provAdjOffset[nextProv + 1];
-      for (let k = ns; k < ne; k++) {
-        const nbO = provOwner[provAdjList[k]];
-        if (nbO === div.owner || n.allies.has(nbO)) { touchesFriendly = true; break; }
-      }
-      if (!touchesFriendly) {
-        div.atSea = true;
-        div.seaTargetProv = nextProv;
-        return;
-      }
-
-      div.inCombat = true;
-      const targetX = provCx[nextProv], targetY = provCy[nextProv];
-      div.targetX = targetX;
-      div.targetY = targetY;
-
-      let friendlySupport = 0;
-      for (let i = 0; i < divisions.length; i++) {
-        const fd = divisions[i];
-        if (fd !== div && (fd.owner === div.owner || n.allies.has(fd.owner))) {
-          if (Math.hypot(fd.x - targetX, fd.y - targetY) < 28) friendlySupport += fd.troopsK * 0.38;
-        }
-      }
-
-      let defPower = 22;
-      const defenders = [];
-      for (let i = 0; i < divisions.length; i++) {
-        const od = divisions[i];
-        if (od.owner === nextOwner && Math.hypot(od.x - targetX, od.y - targetY) < 25) {
-          const defMod = isDivisionEncircled(od) ? 0.28 : (0.60 + 0.40 * ((od.org ?? 100) / 100));
-          defPower += od.troopsK * defMod;
-          defenders.push(od);
-        }
-      }
-
-      const atkRank = computeMilitaryRank(n);
-      const defRank = computeMilitaryRank(nations[nextOwner]);
-      const rankDiff = clamp(atkRank - defRank, -4, 4);
-      const rankMult = 1 + rankDiff * 0.12;
-      const tacticBonus = n.tactic === 'center' ? 1.10 : 1.0;
-      const momentum = 1 + Math.min(0.40, (div.stuckTicks || 0) * 0.08);
-      const atkOrgFactor = 0.55 + 0.45 * ((div.org ?? 100) / 100);
-      const atkMod = (encircled ? 0.25 : 1.0) * (n.doc === 'blitz' ? 1.14 : (n.doc === 'mass' ? 1.06 : 1.0)) * momentum * rankMult * tacticBonus * atkOrgFactor;
-      const atkPower = (div.troopsK + friendlySupport) * atkMod * (0.88 + Math.random() * 0.22);
-
-      const lossA = clamp(defPower * 0.004, 0.03, 0.75);
-      const lossD = clamp(atkPower * 0.005, 0.04, 1.05);
-      n.currentWarLossesK += lossA;
-      n.totalLossesK += lossA;
-      n.popM = Math.max(0.15, (n.popM || 5) - lossA * 0.0010);
-      if (nations[nextOwner]) {
-        nations[nextOwner].currentWarLossesK += lossD;
-        nations[nextOwner].totalLossesK += lossD;
-        nations[nextOwner].popM = Math.max(0.15, (nations[nextOwner].popM || 5) - lossD * 0.0010);
-      }
-      totalGlobalCasualtiesK += (lossA + lossD);
-
-      activeAttacks.push({ x1: div.x, y1: div.y, x2: targetX, y2: targetY, color: n.hex, battle: true, life: 16 });
-
-      if (atkPower > defPower * 1.24 || (rankDiff >= 2 && (div.stuckTicks || 0) >= 6)) {
-        const radius = clamp(1.5 + Math.sqrt(div.troopsK + friendlySupport * 0.25) * 0.04, 1.6, 2.3);
-        captureCircleAround(nextProv, div.owner, radius);
-        div.provId = nextProv;
-        div.x = targetX;
-        div.y = targetY;
-        div.stuckTicks = 0;
-        div.org = Math.max(12, (div.org ?? 100) - 8);
-        div.troopsK = Math.max(12, div.troopsK - defPower * 0.025);
-
-        for (let k = 0; k < defenders.length; k++) {
-          const defDiv = defenders[k];
-          defDiv.org = Math.max(0, (defDiv.org ?? 100) - 18);
-          defDiv.troopsK = Math.max(10, defDiv.troopsK - (atkPower * 0.08) / defenders.length);
-          if (defDiv.org <= 12) {
-            if (isDivisionEncircled(defDiv)) {
-              divisions = divisions.filter(d => d.id !== defDiv.id);
-            } else {
-              retreatDivisionOneStep(defDiv, div.x, div.y);
-            }
-          }
-        }
-      } else {
-        div.stuckTicks = (div.stuckTicks || 0) + 1;
-        div.org = Math.max(10, (div.org ?? 100) - 8);
-        div.troopsK = Math.max(12, div.troopsK - defPower * 0.025);
-        if (div.org <= 14 && !encircled) {
-          retreatDivisionOneStep(div, targetX, targetY);
+  function carveSeaChannel(ptsLonLat, widthPx) {
+    for (let s = 0; s < ptsLonLat.length - 1; s++) {
+      const [u1, v1] = lonLatToUV(ptsLonLat[s][0], ptsLonLat[s][1]);
+      const [u2, v2] = lonLatToUV(ptsLonLat[s + 1][0], ptsLonLat[s + 1][1]);
+      const x1 = u1 * GRID_W, y1 = v1 * GRID_H;
+      const x2 = u2 * GRID_W, y2 = v2 * GRID_H;
+      const minX = clamp(Math.floor(Math.min(x1, x2) - widthPx - 2), 0, GRID_W - 1);
+      const maxX = clamp(Math.ceil(Math.max(x1, x2) + widthPx + 2), 0, GRID_W - 1);
+      const minY = clamp(Math.floor(Math.min(y1, y2) - widthPx - 2), 0, GRID_H - 1);
+      const maxY = clamp(Math.ceil(Math.max(y1, y2) + widthPx + 2), 0, GRID_H - 1);
+      for (let y = minY; y <= maxY; y++) {
+        for (let x = minX; x <= maxX; x++) {
+          if (distToSegment(x, y, x1, y1, x2, y2) <= widthPx) landMask[y * GRID_W + x] = 0;
         }
       }
     }
@@ -2801,7 +2369,7 @@
       }
     }
     satCtx.putImageData(img, 0, 0);
-    cachedSatData = img.data;
+    cachedSatData = d;
   }
 
   function generateFallbackSatellite(type) {
@@ -2840,13 +2408,12 @@
       }
     }
     satCtx.putImageData(img, 0, 0);
-    cachedSatData = img.data;
+    cachedSatData = d;
   }
 
   function scanSatelliteToLandMask() {
-    const imgData = satCtx.getImageData(0, 0, GRID_W, GRID_H);
-    cachedSatData = imgData.data;
-    const data = imgData.data;
+    const data = satCtx.getImageData(0, 0, GRID_W, GRID_H).data;
+    cachedSatData = data;
     for (let i = 0; i < TOTAL_CELLS; i++) {
       const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
       const isWater = (b > r + 10 && b > g + 4) || (r < 28 && g < 46 && b > 34);
@@ -2988,7 +2555,6 @@
       for (const nb of adjSets[i]) provAdjList[cursor++] = nb;
     }
     provAdjOffset[provCount] = cursor;
-    uploadStaticMeshToWebGL();
   }
 
   function findNearestLandProv(u, v) {
@@ -3226,7 +2792,7 @@
     if (!n || !n.alive) return 1;
     const readyMult = n.readiness === 'high' ? 1.22 : (n.readiness === 'low' ? 0.72 : 1.0);
     const debtPenalty = n.gold < 0 ? 0.65 : (n.gold < 150 ? 0.85 : 1.0);
-    const attritionPenalty = clamp(1 - ((n.currentWarLossesK || 0) / Math.max(200, n.armyK * 2.5)), 0.55, 1.0);
+    const attritionPenalty = clamp(1 - ((n.currentWarLossesK || 0) / Math.max(180, n.armyK * 2.2)), 0.50, 1.0);
     const landShare = n.provCount / Math.max(1, totalLandProvCount);
     const score = (n.armyK * 0.35 + (n.gdp || 100) * 0.42 + landShare * 4800) * readyMult * debtPenalty * attritionPenalty;
     if (score >= 1650) return 6;
@@ -3324,6 +2890,7 @@
       aiEnabled: true,
       isMajor: false,
       overlordId: -1,
+      allianceId: -1,
       readiness: 'normal',
       tactic: 'spread',
       gdp: 160,
@@ -3584,10 +3151,12 @@
 
       recalcNationStats();
       rebuildArmyDivisionsAndFronts();
+      uploadStaticMeshToWebGL();
       polDirty = true;
       updateAllUI();
     } catch (_) {
       await initFallbackFromBoxes(year);
+      uploadStaticMeshToWebGL();
     }
   }
 
@@ -3607,6 +3176,7 @@
     divisions = [];
     frontlineGroups = [];
     activeAttacks = [];
+    alliances = [];
     warPreOwners.clear();
     warTypes.clear();
     selectedNationId = -1;
@@ -3620,6 +3190,10 @@
     buildMicroProvinceMesh(targetProvDensity);
     rebuildCitiesMesh();
     await initNationsFromGeoJSON(currentEra);
+
+    if (historicalAlliancesEnabled) {
+      applyHistoricalAlliances(currentEra);
+    }
 
     if (gameMode === 'player') {
       const aliveList = nations.filter(n => n.alive);
@@ -3700,6 +3274,642 @@
       for (const eId of Array.from(n.enemies)) if (!nations[eId]?.alive) n.enemies.delete(eId);
       for (const aId of Array.from(n.allies)) if (!nations[aId]?.alive) n.allies.delete(aId);
       if (n.overlordId >= 0 && !nations[n.overlordId]?.alive) liberatePuppet(n.id);
+    }
+  }
+
+  // ============================================================================
+  // 10. DIVISIONS (VERSION "RODO" — INDIVIDUAL PATHFINDING & 25% NAVAL QUOTA)
+  // ============================================================================
+  function rebuildArmyDivisionsAndFronts() {
+    divisions = [];
+    let divId = 1;
+
+    for (let nId = 0; nId < nations.length; nId++) {
+      const n = nations[nId];
+      if (!n.alive || n.provCount === 0) continue;
+
+      const owned = [];
+      for (let i = 0; i < provCount; i++) if (provArea[i] > 0 && provOwner[i] === nId) owned.push(i);
+      if (owned.length === 0) continue;
+
+      const targetDivs = clamp(Math.round(n.armyK / 24), 4, 48);
+      const perDivK = Math.max(25, Math.round(n.armyK / targetDivs));
+      const step = Math.max(1, Math.floor(owned.length / targetDivs));
+
+      for (let d = 0; d < targetDivs; d++) {
+        const pid = (d === 0 && n.capitalProvId >= 0 && provOwner[n.capitalProvId] === nId)
+          ? n.capitalProvId
+          : owned[Math.min(owned.length - 1, d * step)];
+        divisions.push({
+          id: divId++,
+          owner: nId,
+          provId: pid,
+          x: provCx[pid],
+          y: provCy[pid],
+          renderX: provCx[pid],
+          renderY: provCy[pid],
+          targetX: provCx[pid],
+          targetY: provCy[pid],
+          spawnAlpha: 1,
+          troopsK: perDivK,
+          maxTroopsK: perDivK,
+          org: 100,
+          atSea: false,
+          seaTargetProv: -1,
+          seaTicks: 0,
+          landCooldown: 0,
+          navalPrep: 0,
+          inCombat: false,
+          retreatCooldown: 0,
+          isDeploying: false,
+          stuckTicks: 0
+        });
+      }
+    }
+    rebuildFrontlineClusters();
+  }
+
+  function isDivisionEncircled(div) {
+    if (div.atSea) return false;
+    const n = nations[div.owner];
+    if (!n || div.provId < 0 || div.provId >= provCount) return false;
+    const startOwner = provOwner[div.provId];
+    if (startOwner !== div.owner && !n.allies.has(startOwner)) return false;
+
+    const MAX_POCKET = 65;
+    const visited = new Set([div.provId]);
+    const queue = [div.provId];
+    let touchesWater = false;
+
+    for (let head = 0; head < queue.length; head++) {
+      const cur = queue[head];
+      if (cur === n.capitalProvId || provCity[cur] >= 0) return false;
+      if (visited.size >= MAX_POCKET) return false;
+
+      const px = Math.round(provCx[cur]);
+      const py = Math.round(provCy[cur]);
+      if ((px > 0 && !landMask[py * GRID_W + px - 1]) ||
+          (px + 1 < GRID_W && !landMask[py * GRID_W + px + 1]) ||
+          (py > 0 && !landMask[(py - 1) * GRID_W + px]) ||
+          (py + 1 < GRID_H && !landMask[(py + 1) * GRID_W + px])) {
+        touchesWater = true;
+      }
+
+      const s = provAdjOffset[cur], e = provAdjOffset[cur + 1];
+      for (let k = s; k < e; k++) {
+        const nb = provAdjList[k];
+        if (provArea[nb] === 0) continue;
+        const nbO = provOwner[nb];
+        if (nbO === div.owner || n.allies.has(nbO)) {
+          if (!visited.has(nb)) {
+            visited.add(nb);
+            queue.push(nb);
+          }
+        }
+      }
+    }
+
+    return !touchesWater;
+  }
+
+  function hasLandBorderBetween(aId, bId) {
+    const step = provCount > 450000 ? 3 : (provCount > 200000 ? 2 : 1);
+    for (let i = 0; i < provCount; i += step) {
+      if (provArea[i] === 0 || provOwner[i] !== aId) continue;
+      const s = provAdjOffset[i], e = provAdjOffset[i + 1];
+      for (let k = s; k < e; k++) {
+        if (provOwner[provAdjList[k]] === bId) return true;
+      }
+    }
+    return false;
+  }
+
+  function snapDivisionsToFrontlineOnWar(nId) {
+    const slots = buildOrderedFrontSlotsForNation(nId);
+    if (slots.length === 0) return;
+    const myDivs = divisions.filter(d => d.owner === nId);
+    for (let i = 0; i < myDivs.length; i++) {
+      const d = myDivs[i];
+      const slotIdx = Math.min(slots.length - 1, Math.floor(((i + 0.5) / Math.max(1, myDivs.length)) * slots.length));
+      const slot = slots[slotIdx];
+      const homeBorderProv = findNearestOwnedProv(nId, slot.x, slot.y);
+      if (homeBorderProv >= 0) {
+        d.provId = homeBorderProv;
+        d.x = provCx[homeBorderProv];
+        d.y = provCy[homeBorderProv];
+        d.renderX = d.x;
+        d.renderY = d.y;
+        d.spawnAlpha = 0.05;
+        d.targetX = slot.x;
+        d.targetY = slot.y;
+        d.atSea = false;
+        d.seaTargetProv = -1;
+        d.seaTicks = 0;
+        d.navalPrep = 0;
+      }
+    }
+  }
+
+  function buildOrderedFrontSlotsForNation(nId) {
+    const n = nations[nId];
+    if (!n || n.enemies.size === 0) return [];
+
+    const rawSlots = [];
+    const step = provCount > 450000 ? 3 : (provCount > 200000 ? 2 : 1);
+    for (let i = 0; i < provCount; i += step) {
+      if (provArea[i] === 0) continue;
+      const o = provOwner[i];
+      if (!n.enemies.has(o)) continue;
+
+      let touchesFriendly = false;
+      const s = provAdjOffset[i], e = provAdjOffset[i + 1];
+      for (let k = s; k < e; k++) {
+        const nbO = provOwner[provAdjList[k]];
+        if (nbO === nId || n.allies.has(nbO)) { touchesFriendly = true; break; }
+      }
+      if (!touchesFriendly) continue;
+
+      rawSlots.push({ provId: i, x: provCx[i], y: provCy[i] });
+    }
+
+    if (rawSlots.length <= 1) return rawSlots;
+
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    for (let i = 0; i < rawSlots.length; i++) {
+      const p = rawSlots[i];
+      if (p.x < minX) minX = p.x; if (p.x > maxX) maxX = p.x;
+      if (p.y < minY) minY = p.y; if (p.y > maxY) maxY = p.y;
+    }
+    const spanX = maxX - minX, spanY = maxY - minY;
+    if (spanX >= spanY) rawSlots.sort((a, b) => (a.x - b.x) || (a.y - b.y));
+    else rawSlots.sort((a, b) => (a.y - b.y) || (a.x - b.x));
+    return rawSlots;
+  }
+
+  function pickBroadLandingZone(ownerId, fromX, fromY) {
+    const n = nations[ownerId];
+    if (!n || n.enemies.size === 0) return -1;
+
+    let bestProv = -1;
+    let bestScore = Infinity;
+    const step = provCount > 450000 ? 3 : (provCount > 200000 ? 2 : 1);
+
+    for (let i = 0; i < provCount; i += step) {
+      if (provArea[i] === 0) continue;
+      if (!n.enemies.has(provOwner[i])) continue;
+
+      const px = Math.round(provCx[i]);
+      const py = Math.round(provCy[i]);
+      let landNeighbors = 0;
+      let waterNeighbors = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const sx = clamp(px + dx, 0, GRID_W - 1);
+          const sy = clamp(py + dy, 0, GRID_H - 1);
+          if (landMask[sy * GRID_W + sx]) landNeighbors++;
+          else waterNeighbors++;
+        }
+      }
+      if (waterNeighbors === 0) continue;
+
+      const dist = Math.hypot(provCx[i] - fromX, provCy[i] - fromY);
+      const tinyPenalty = landNeighbors < 8 ? 35 : 0;
+      const score = dist + tinyPenalty;
+      if (score < bestScore) {
+        bestScore = score;
+        bestProv = i;
+      }
+    }
+    return bestProv;
+  }
+
+  function pickFrontlineTargetForDivision(div, orderedIdx, totalOwnedDivs, frontSlots, seaQuotaState) {
+    const n = nations[div.owner];
+    if (!n || n.enemies.size === 0) return -1;
+
+    if (div.atSea && div.seaTargetProv >= 0 && n.enemies.has(provOwner[div.seaTargetProv])) {
+      return div.seaTargetProv;
+    }
+
+    const hasIslandOrOverseasEnemy = frontSlots.length <= 8;
+
+    if (frontSlots.length > 0 && !(hasIslandOrOverseasEnemy && orderedIdx % 2 === 1)) {
+      div.atSea = false;
+      div.seaTargetProv = -1;
+
+      const share = (orderedIdx + 0.5) / Math.max(1, totalOwnedDivs);
+      let slotIdx = Math.min(frontSlots.length - 1, Math.floor(share * frontSlots.length));
+      if (n.tactic === 'center') {
+        const mid = Math.floor(frontSlots.length * 0.5);
+        slotIdx = Math.round(lerp(slotIdx, mid, 0.55));
+      }
+      const assignedSlot = frontSlots[slotIdx];
+      const curStart = provAdjOffset[div.provId];
+      const curEnd = provAdjOffset[div.provId + 1];
+      let bestAdjEnemy = -1;
+      let bestAdjDist = Infinity;
+      for (let k = curStart; k < curEnd; k++) {
+        const nb = provAdjList[k];
+        if (provArea[nb] > 0 && n.enemies.has(provOwner[nb])) {
+          const d = Math.hypot(provCx[nb] - assignedSlot.x, provCy[nb] - assignedSlot.y);
+          if (d < bestAdjDist) { bestAdjDist = d; bestAdjEnemy = nb; }
+        }
+      }
+      if (bestAdjEnemy >= 0) {
+        div.isDeploying = false;
+        return bestAdjEnemy;
+      }
+
+      const homeApproachProv = findNearestOwnedProv(div.owner, assignedSlot.x, assignedSlot.y);
+      if (homeApproachProv >= 0 && homeApproachProv !== div.provId) {
+        div.isDeploying = true;
+        return homeApproachProv;
+      }
+      div.isDeploying = false;
+      return assignedSlot.provId;
+    }
+
+    if ((div.landCooldown || 0) > 0) return -1;
+    if (seaQuotaState && seaQuotaState.used >= seaQuotaState.limit) return -1;
+
+    div.isDeploying = false;
+    const landingProv = pickBroadLandingZone(div.owner, div.x, div.y);
+    if (landingProv < 0) return -1;
+
+    if (seaQuotaState) seaQuotaState.used++;
+    div.atSea = true;
+    div.seaTargetProv = landingProv;
+    div.seaTicks = 0;
+    return landingProv;
+  }
+
+  function rebuildFrontlineClusters() {
+    frontlineGroups = [];
+    const totalByNation = new Float64Array(nations.length);
+    for (const d of divisions) if (nations[d.owner]?.alive) totalByNation[d.owner] += d.troopsK;
+    for (const n of nations) n.armyK = Math.round(totalByNation[n.id]);
+
+    for (let nId = 0; nId < nations.length; nId++) {
+      const n = nations[nId];
+      if (!n.alive || n.enemies.size === 0) continue;
+
+      for (const eId of n.enemies) {
+        const en = nations[eId];
+        if (!en || !en.alive) continue;
+
+        const frontDivs = [];
+        for (const d of divisions) {
+          if (d.owner !== nId) continue;
+          const distEn = Math.hypot(d.x - en.labelX, d.y - en.labelY);
+          const distOwn = Math.hypot(d.x - n.labelX, d.y - n.labelY);
+          if (distEn < distOwn * 1.85 || d.atSea) frontDivs.push(d);
+        }
+        if (frontDivs.length === 0) continue;
+
+        let fx = 0, fy = 0, troops = 0;
+        for (const d of frontDivs) { fx += d.x; fy += d.y; troops += d.troopsK; }
+        fx /= frontDivs.length;
+        fy /= frontDivs.length;
+
+        const angle = clamp(Math.atan2(en.labelY - fy, en.labelX - fx) + Math.PI * 0.5, -0.85, 0.85);
+        const arrows = [];
+        for (let i = 0; i < Math.min(6, frontDivs.length); i++) {
+          const d = frontDivs[Math.floor((i * frontDivs.length) / Math.min(6, frontDivs.length))];
+          if (d.targetX === undefined || d.targetY === undefined) continue;
+          const dx = d.targetX - d.x;
+          const dy = d.targetY - d.y;
+          const len = Math.hypot(dx, dy);
+          if (len > 4 && len < 75) {
+            const perpX = -dy / len;
+            const perpY = dx / len;
+            arrows.push({
+              x1: d.x,
+              y1: d.y,
+              cx: (d.x + d.targetX) * 0.5 + perpX * Math.min(6, len * 0.12),
+              cy: (d.y + d.targetY) * 0.5 + perpY * Math.min(6, len * 0.12),
+              x2: d.targetX,
+              y2: d.targetY
+            });
+          }
+        }
+
+        frontlineGroups.push({ owner: nId, enemy: eId, x: fx, y: fy, angle, troopsK: troops, arrows });
+      }
+    }
+  }
+
+  function retreatDivisionOneStep(div, threatX, threatY) {
+    div.org = clamp((div.org ?? 100) + 12, 20, 100);
+    div.retreatCooldown = 4;
+    div.inCombat = false;
+
+    const sAdj = provAdjOffset[div.provId], eAdj = provAdjOffset[div.provId + 1];
+    let bestRetreat = -1, bestDist = -1;
+    for (let k = sAdj; k < eAdj; k++) {
+      const nb = provAdjList[k];
+      if (provArea[nb] > 0 && provOwner[nb] === div.owner) {
+        const d = Math.hypot(provCx[nb] - threatX, provCy[nb] - threatY);
+        if (d > bestDist) { bestDist = d; bestRetreat = nb; }
+      }
+    }
+    if (bestRetreat >= 0) {
+      div.provId = bestRetreat;
+      div.x = provCx[bestRetreat];
+      div.y = provCy[bestRetreat];
+      div.targetX = div.x;
+      div.targetY = div.y;
+    }
+  }
+
+  function advanceDivisionToward(div, targetProv) {
+    const n = nations[div.owner];
+    if (!n || targetProv < 0) return;
+
+    div.inCombat = false;
+
+    if ((div.landCooldown || 0) > 0) div.landCooldown--;
+
+    if ((div.retreatCooldown || 0) > 0) {
+      div.retreatCooldown--;
+      div.org = Math.min(100, (div.org ?? 100) + 8);
+      return;
+    }
+
+    if (div.atSea) {
+      const tx = provCx[targetProv], ty = provCy[targetProv];
+      const dx = tx - div.x, dy = ty - div.y;
+      const dist = Math.hypot(dx, dy);
+      div.seaTicks = (div.seaTicks || 0) + 1;
+
+      if (dist < 2.2) {
+        if (n.enemies.has(provOwner[targetProv])) {
+          captureCircleAround(targetProv, div.owner, 3.2);
+          div.provId = targetProv;
+          div.x = tx;
+          div.y = ty;
+          div.targetX = tx;
+          div.targetY = ty;
+        } else {
+          const fallbackLand = findNearestOwnedProv(div.owner, tx, ty);
+          if (fallbackLand >= 0) {
+            div.provId = fallbackLand;
+            div.x = provCx[fallbackLand];
+            div.y = provCy[fallbackLand];
+          }
+        }
+        div.atSea = false;
+        div.seaTargetProv = -1;
+        div.seaTicks = 0;
+        div.landCooldown = 5;
+        return;
+      }
+
+      const stepLen = Math.min(dist, 2.1);
+      const nx = clamp(div.x + (dx / dist) * stepLen, 0, GRID_W - 1);
+      const ny = clamp(div.y + (dy / dist) * stepLen, 0, GRID_H - 1);
+      div.x = nx;
+      div.y = ny;
+      div.targetX = tx;
+      div.targetY = ty;
+
+      if (div.seaTicks >= 3) {
+        let enemyLandPid = -1;
+        let friendlyLandPid = -1;
+        const cx = Math.round(nx), cy = Math.round(ny);
+        for (let oy = -1; oy <= 1; oy++) {
+          for (let ox = -1; ox <= 1; ox++) {
+            const sx = clamp(cx + ox, 0, GRID_W - 1);
+            const sy = clamp(cy + oy, 0, GRID_H - 1);
+            const cIdx = sy * GRID_W + sx;
+            if (!landMask[cIdx]) continue;
+            const p = cellProvId[cIdx];
+            if (p < 0) continue;
+            if (n.enemies.has(provOwner[p])) enemyLandPid = p;
+            else if (dist < 6 && (provOwner[p] === div.owner || n.allies.has(provOwner[p]))) friendlyLandPid = p;
+          }
+        }
+
+        if (enemyLandPid >= 0) {
+          captureCircleAround(enemyLandPid, div.owner, 3.2);
+          div.atSea = false;
+          div.seaTargetProv = -1;
+          div.seaTicks = 0;
+          div.landCooldown = 5;
+          div.provId = enemyLandPid;
+          div.x = provCx[enemyLandPid];
+          div.y = provCy[enemyLandPid];
+          div.targetX = div.x;
+          div.targetY = div.y;
+          div.org = Math.max(50, (div.org ?? 100) - 8);
+          div.inCombat = true;
+        } else if (friendlyLandPid >= 0 && dist < 5) {
+          div.atSea = false;
+          div.seaTargetProv = -1;
+          div.seaTicks = 0;
+          div.landCooldown = 5;
+          div.provId = friendlyLandPid;
+          div.x = provCx[friendlyLandPid];
+          div.y = provCy[friendlyLandPid];
+          div.targetX = div.x;
+          div.targetY = div.y;
+        }
+      }
+      return;
+    }
+
+    let isDirectlyAdjacent = false;
+    const sAdj = provAdjOffset[div.provId], eAdj = provAdjOffset[div.provId + 1];
+    for (let k = sAdj; k < eAdj; k++) {
+      if (provAdjList[k] === targetProv) { isDirectlyAdjacent = true; break; }
+    }
+
+    let nextProv = -1;
+    if (isDirectlyAdjacent) {
+      nextProv = targetProv;
+      div.targetX = provCx[targetProv];
+      div.targetY = provCy[targetProv];
+    } else {
+      const tx = provCx[targetProv], ty = provCy[targetProv];
+      const dx = tx - div.x, dy = ty - div.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1) return;
+
+      const combatSpeed = n.doc === 'blitz' ? 1.25 : (n.doc === 'network' ? 1.05 : 0.90);
+      const docSpeed = div.isDeploying ? 2.4 : combatSpeed;
+      const stepLen = Math.min(dist, docSpeed);
+      let nx = clamp(Math.round(div.x + (dx / dist) * stepLen), 0, GRID_W - 1);
+      let ny = clamp(Math.round(div.y + (dy / dist) * stepLen), 0, GRID_H - 1);
+      let cell = ny * GRID_W + nx;
+      div.targetX = tx;
+      div.targetY = ty;
+
+      if (!landMask[cell]) {
+        let bestNb = -1, bestNbDist = Infinity;
+        for (let k = sAdj; k < eAdj; k++) {
+          const nb = provAdjList[k];
+          if (provArea[nb] === 0) continue;
+          const nbO = provOwner[nb];
+          if (div.isDeploying && nbO !== div.owner && !n.allies.has(nbO)) continue;
+          const d = Math.hypot(provCx[nb] - tx, provCy[nb] - ty);
+          if (d < bestNbDist) { bestNbDist = d; bestNb = nb; }
+        }
+        if (bestNb >= 0 && (div.stuckTicks || 0) < 4) {
+          nextProv = bestNb;
+          div.stuckTicks = (div.stuckTicks || 0) + 1;
+        } else if ((div.landCooldown || 0) === 0) {
+          div.atSea = true;
+          div.seaTargetProv = targetProv;
+          div.seaTicks = 1;
+          div.stuckTicks = 0;
+          div.x = clamp(div.x + (dx / dist) * 1.8, 0, GRID_W - 1);
+          div.y = clamp(div.y + (dy / dist) * 1.8, 0, GRID_H - 1);
+          return;
+        } else {
+          return;
+        }
+      } else {
+        nextProv = cellProvId[cell];
+      }
+    }
+
+    if (nextProv < 0) return;
+    const nextOwner = provOwner[nextProv];
+    const encircled = isDivisionEncircled(div);
+
+    if (encircled) {
+      div.org = Math.max(0, (div.org ?? 100) - 18);
+      div.troopsK = Math.max(0, div.troopsK * 0.84);
+      if (div.org <= 5 || div.troopsK <= 8) {
+        divisions = divisions.filter(d => d.id !== div.id);
+        return;
+      }
+    } else {
+      div.org = Math.min(100, (div.org ?? 100) + 3.5);
+    }
+
+    if (nextOwner === div.owner || n.allies.has(nextOwner)) {
+      div.provId = nextProv;
+      div.x = provCx[nextProv];
+      div.y = provCy[nextProv];
+      div.stuckTicks = Math.max(0, (div.stuckTicks || 0) - 1);
+      return;
+    }
+
+    if (n.enemies.has(nextOwner)) {
+      let touchesFriendly = false;
+      const ns = provAdjOffset[nextProv], ne = provAdjOffset[nextProv + 1];
+      for (let k = ns; k < ne; k++) {
+        const nbO = provOwner[provAdjList[k]];
+        if (nbO === div.owner || n.allies.has(nbO)) { touchesFriendly = true; break; }
+      }
+      if (!touchesFriendly) {
+        div.atSea = true;
+        div.seaTargetProv = nextProv;
+        div.seaTicks = 0;
+        return;
+      }
+
+      const targetX = provCx[nextProv], targetY = provCy[nextProv];
+      div.targetX = targetX;
+      div.targetY = targetY;
+
+      const defenders = [];
+      let defPower = 0;
+      for (let i = 0; i < divisions.length; i++) {
+        const od = divisions[i];
+        if (od.owner === nextOwner && Math.hypot(od.x - targetX, od.y - targetY) < 25) {
+          const defMod = isDivisionEncircled(od) ? 0.28 : (0.60 + 0.40 * ((od.org ?? 100) / 100));
+          defPower += od.troopsK * defMod;
+          defenders.push(od);
+        }
+      }
+
+      if (defenders.length === 0) {
+        const radius = clamp(1.5 + Math.sqrt(div.troopsK) * 0.035, 1.6, 2.2);
+        captureCircleAround(nextProv, div.owner, radius);
+        div.provId = nextProv;
+        div.x = targetX;
+        div.y = targetY;
+        div.stuckTicks = 0;
+        return;
+      }
+
+      div.inCombat = true;
+      defPower += 18;
+
+      let friendlySupport = 0;
+      for (let i = 0; i < divisions.length; i++) {
+        const fd = divisions[i];
+        if (fd !== div && (fd.owner === div.owner || n.allies.has(fd.owner))) {
+          if (Math.hypot(fd.x - targetX, fd.y - targetY) < 28) friendlySupport += fd.troopsK * 0.38;
+        }
+      }
+
+      let friendlyAdjEdges = 0;
+      let totalAdjEdges = 0;
+      for (let k = ns; k < ne; k++) {
+        totalAdjEdges++;
+        const nbO = provOwner[provAdjList[k]];
+        if (nbO === div.owner || n.allies.has(nbO)) friendlyAdjEdges++;
+      }
+      const flankRatio = totalAdjEdges > 0 ? friendlyAdjEdges / totalAdjEdges : 0;
+      const flankMult = 1 + flankRatio * 0.35;
+
+      const atkRank = computeMilitaryRank(n);
+      const defRank = computeMilitaryRank(nations[nextOwner]);
+      const rankDiff = clamp(atkRank - defRank, -4, 4);
+      const rankMult = 1 + rankDiff * 0.12;
+      const tacticBonus = n.tactic === 'center' ? 1.12 : 1.0;
+      const momentum = 1 + Math.min(0.95, (div.stuckTicks || 0) * 0.14);
+      const atkOrgFactor = 0.55 + 0.45 * ((div.org ?? 100) / 100);
+      const atkMod = (encircled ? 0.25 : 1.0) * (n.doc === 'blitz' ? 1.14 : (n.doc === 'mass' ? 1.06 : 1.0)) * momentum * rankMult * tacticBonus * flankMult * atkOrgFactor;
+      const atkPower = (div.troopsK + friendlySupport) * atkMod * (0.85 + Math.random() * 0.30);
+
+      const lossA = clamp(defPower * 0.004, 0.03, 0.75);
+      const lossD = clamp(atkPower * 0.005, 0.04, 1.05);
+      n.currentWarLossesK += lossA;
+      n.totalLossesK += lossA;
+      n.popM = Math.max(0.15, (n.popM || 5) - lossA * 0.0010);
+      if (nations[nextOwner]) {
+        nations[nextOwner].currentWarLossesK += lossD;
+        nations[nextOwner].totalLossesK += lossD;
+        nations[nextOwner].popM = Math.max(0.15, (nations[nextOwner].popM || 5) - lossD * 0.0010);
+      }
+      totalGlobalCasualtiesK += (lossA + lossD);
+
+      activeAttacks.push({ x1: div.x, y1: div.y, x2: targetX, y2: targetY, color: n.hex, battle: true, life: 16 });
+
+      const stalemateBreak = (div.stuckTicks || 0) >= 5 && (atkPower >= defPower * 0.92 || flankRatio >= 0.45);
+      if (atkPower > defPower * 1.15 || stalemateBreak) {
+        const radius = clamp(1.5 + Math.sqrt(div.troopsK + friendlySupport * 0.25) * 0.04, 1.6, 2.3);
+        captureCircleAround(nextProv, div.owner, radius);
+        div.provId = nextProv;
+        div.x = targetX;
+        div.y = targetY;
+        div.stuckTicks = 0;
+        div.org = Math.max(12, (div.org ?? 100) - 7);
+        div.troopsK = Math.max(15, div.troopsK - defPower * 0.022);
+
+        for (let k = 0; k < defenders.length; k++) {
+          const defDiv = defenders[k];
+          defDiv.org = Math.max(0, (defDiv.org ?? 100) - 22);
+          defDiv.troopsK = Math.max(12, defDiv.troopsK - (atkPower * 0.09) / defenders.length);
+          if (defDiv.org <= 12) {
+            if (isDivisionEncircled(defDiv)) {
+              divisions = divisions.filter(d => d.id !== defDiv.id);
+            } else {
+              retreatDivisionOneStep(defDiv, div.x, div.y);
+            }
+          }
+        }
+      } else {
+        div.stuckTicks = (div.stuckTicks || 0) + 1;
+        div.org = Math.max(12, (div.org ?? 100) - 8);
+        div.troopsK = Math.max(15, div.troopsK - defPower * 0.025);
+        if (div.org <= 14 && !encircled) {
+          retreatDivisionOneStep(div, targetX, targetY);
+        }
+      }
     }
   }
 
@@ -3821,8 +4031,173 @@
   }
 
   // ============================================================================
-  // 11. DIPLOMACY (TOTAL/LIMITED WAR, PUPPETS, REVOLUTIONS, GAZETTE)
+  // 11. DIPLOMACY (HISTORICAL BLOCS, PUPPETS, TOTAL/LIMITED WAR, GAZETTE)
   // ============================================================================
+  const HISTORICAL_ALLIANCE_TEMPLATES = {
+    2026: [
+      { name: 'NATO', color: '#1d4ed8', patterns: ['united states', 'united kingdom', 'france', 'germany', 'italy', 'spain', 'poland', 'romania', 'netherlands', 'belgium', 'czech', 'greece', 'portugal', 'sweden', 'finland', 'norway', 'denmark', 'hungary', 'slovakia', 'bulgaria', 'croatia', 'slovenia', 'estonia', 'latvia', 'lithuania', 'albania', 'montenegro', 'macedonia', 'iceland', 'luxembourg', 'turkey', 'canada'] },
+      { name: 'CSTO', color: '#15803d', patterns: ['russia', 'belarus', 'armenia', 'kazakhstan', 'kyrgyzstan', 'tajikistan'] }
+    ],
+    1938: [
+      { name: 'Axis Powers', color: '#374151', patterns: ['germany', 'italy', 'japan', 'hungary'] },
+      { name: 'Allied Powers', color: '#2563eb', patterns: ['united kingdom', 'france', 'poland', 'czech'] }
+    ],
+    1912: [
+      { name: 'Triple Entente', color: '#2563eb', patterns: ['united kingdom', 'france', 'russia', 'serbia', 'montenegro'] },
+      { name: 'Central Powers', color: '#4b5563', patterns: ['germany', 'german', 'austro', 'austria', 'italy', 'ottoman', 'bulgaria'] }
+    ],
+    1800: [
+      { name: 'French Empire & Satellites', color: '#1d4ed8', patterns: ['france', 'french', 'batavian', 'helvetic', 'spain'] },
+      { name: 'Second Coalition', color: '#b91c1c', patterns: ['united kingdom', 'britain', 'austria', 'habsburg', 'russia', 'ottoman', 'portugal', 'naples'] }
+    ]
+  };
+
+  function getRootOverlordId(nId) {
+    let cur = nId;
+    const seen = new Set();
+    while (cur >= 0 && nations[cur] && nations[cur].overlordId >= 0) {
+      if (seen.has(cur)) break;
+      seen.add(cur);
+      cur = nations[cur].overlordId;
+    }
+    return cur;
+  }
+
+  function isSubjugatedBy(candidateId, potentialOverlordId) {
+    let cur = candidateId;
+    const seen = new Set();
+    while (cur >= 0 && nations[cur] && nations[cur].overlordId >= 0) {
+      if (seen.has(cur)) break;
+      seen.add(cur);
+      if (nations[cur].overlordId === potentialOverlordId) return true;
+      cur = nations[cur].overlordId;
+    }
+    return false;
+  }
+
+  function getEffectiveAllianceForNation(nId) {
+    const rootId = getRootOverlordId(nId);
+    const root = nations[rootId];
+    if (!root || root.allianceId < 0) return null;
+    const bloc = alliances[root.allianceId];
+    if (!bloc || bloc.members.size < 2) return null;
+    return bloc;
+  }
+
+  function syncAllianceMembershipSets() {
+    for (const n of nations) {
+      if (!n.alive) continue;
+      n.allies.clear();
+    }
+    for (const bloc of alliances) {
+      for (const mId of Array.from(bloc.members)) {
+        if (!nations[mId]?.alive) bloc.members.delete(mId);
+      }
+      if (bloc.members.size < 2) {
+        for (const mId of bloc.members) {
+          if (nations[mId]) nations[mId].allianceId = -1;
+        }
+        bloc.members.clear();
+        continue;
+      }
+      if (!bloc.members.has(bloc.leaderId)) {
+        bloc.leaderId = Array.from(bloc.members)[0];
+      }
+      for (const aId of bloc.members) {
+        nations[aId].allianceId = bloc.id;
+        for (const bId of bloc.members) {
+          if (aId !== bId) nations[aId].allies.add(bId);
+        }
+      }
+    }
+    for (const n of nations) {
+      if (!n.alive || n.overlordId < 0) continue;
+      const rootId = getRootOverlordId(n.id);
+      if (rootId >= 0 && rootId !== n.id && nations[rootId]?.alive) {
+        n.allies.add(rootId);
+        nations[rootId].allies.add(n.id);
+        const rootBloc = getEffectiveAllianceForNation(rootId);
+        if (rootBloc) {
+          for (const mId of rootBloc.members) {
+            if (mId !== n.id && nations[mId]?.alive) {
+              n.allies.add(mId);
+              nations[mId].allies.add(n.id);
+            }
+          }
+        }
+      }
+    }
+    polDirty = true;
+  }
+
+  function createOrJoinAllianceBloc(aId, bId, customName = null, customHex = null) {
+    const a = nations[aId], b = nations[bId];
+    if (!a || !b || !a.alive || !b.alive) return;
+
+    let blocA = a.allianceId >= 0 ? alliances[a.allianceId] : null;
+    let blocB = b.allianceId >= 0 ? alliances[b.allianceId] : null;
+
+    if (blocA && blocB && blocA.id !== blocB.id) {
+      for (const mId of blocB.members) {
+        blocA.members.add(mId);
+        nations[mId].allianceId = blocA.id;
+      }
+      blocB.members.clear();
+    } else if (blocA) {
+      blocA.members.add(bId);
+      b.allianceId = blocA.id;
+    } else if (blocB) {
+      blocB.members.add(aId);
+      a.allianceId = blocB.id;
+    } else {
+      const id = alliances.length;
+      const hex = customHex || a.hex;
+      const bloc = {
+        id,
+        name: customName || `${a.name} Pact`,
+        hex,
+        rgb: hexToRgb(hex),
+        leaderId: aId,
+        members: new Set([aId, bId])
+      };
+      alliances.push(bloc);
+      a.allianceId = id;
+      b.allianceId = id;
+    }
+    syncAllianceMembershipSets();
+  }
+
+  function leaveAllianceBloc(nId) {
+    const n = nations[nId];
+    if (!n) return;
+    if (n.allianceId >= 0 && alliances[n.allianceId]) {
+      alliances[n.allianceId].members.delete(nId);
+      n.allianceId = -1;
+    }
+    syncAllianceMembershipSets();
+    addNews(`${n.name} left their alliance bloc`);
+    showToast(`${n.name} left the alliance`);
+  }
+
+  function applyHistoricalAlliances(era) {
+    const templates = HISTORICAL_ALLIANCE_TEMPLATES[era] || HISTORICAL_ALLIANCE_TEMPLATES[2026];
+    for (const tpl of templates) {
+      const matched = [];
+      for (const n of nations) {
+        if (!n.alive || n.allianceId >= 0) continue;
+        const low = n.name.toLowerCase();
+        if (tpl.patterns.some(pat => low.includes(pat))) matched.push(n.id);
+      }
+      if (matched.length >= 2) {
+        const leaderId = matched[0];
+        for (let i = 1; i < matched.length; i++) {
+          createOrJoinAllianceBloc(leaderId, matched[i], tpl.name, tpl.color);
+        }
+      }
+    }
+    polDirty = true;
+  }
+
   function warKey(a, b) { return a < b ? `${a}_${b}` : `${b}_${a}`; }
 
   function openGazette(paperName, headline, bodyText, footerText = 'Diplomatic Press Wire', autoShow = true) {
@@ -3887,16 +4262,19 @@
     }
   }
 
-  function declareWar(aId, bId, mode = 'total') {
+  function declareWar(aId, bId, mode = 'total', isAllianceCall = false) {
     if (aId === bId || aId < 0 || bId < 0) return;
     const a = nations[aId], b = nations[bId];
     if (!a || !b || !a.alive || !b.alive || a.enemies.has(bId)) return;
 
+    if (a.allies.has(bId) || (getEffectiveAllianceForNation(aId)?.id === getEffectiveAllianceForNation(bId)?.id && getEffectiveAllianceForNation(aId) !== null)) {
+      if (!isAllianceCall) showToast('Cannot declare war on an ally! Leave alliance first.');
+      return;
+    }
+
     if (b.overlordId === aId) liberatePuppet(bId);
     if (a.overlordId === bId) liberatePuppet(aId);
 
-    a.allies.delete(bId);
-    b.allies.delete(aId);
     a.enemies.add(bId);
     b.enemies.add(aId);
 
@@ -3912,7 +4290,26 @@
     }
 
     if (b.overlordId >= 0 && nations[b.overlordId]?.alive && b.overlordId !== aId) {
-      declareWar(aId, b.overlordId, mode);
+      declareWar(aId, b.overlordId, mode, true);
+    }
+
+    if (!isAllianceCall) {
+      const defenderBloc = getEffectiveAllianceForNation(bId);
+      const alliedCandidates = new Set(b.allies);
+      if (defenderBloc) {
+        for (const mId of defenderBloc.members) alliedCandidates.add(mId);
+      }
+      for (const allyId of alliedCandidates) {
+        if (allyId === aId || allyId === bId) continue;
+        const allyNation = nations[allyId];
+        if (!allyNation || !allyNation.alive || allyNation.enemies.has(aId)) continue;
+        if (allyNation.allies.has(aId)) continue;
+        const distToAggressor = Math.hypot(allyNation.labelX - a.labelX, allyNation.labelY - a.labelY);
+        if (hasLandBorderBetween(allyId, aId) || distToAggressor < 220) {
+          addNews(`[ALLIANCE] ${allyNation.name} joined the war to defend ${b.name}`);
+          declareWar(aId, allyId, mode, true);
+        }
+      }
     }
 
     snapDivisionsToFrontlineOnWar(aId);
@@ -3951,11 +4348,15 @@
     const a = nations[aId], b = nations[bId];
     if (!a || !b || !a.alive || !b.alive) return;
     if (a.enemies.has(bId)) { showToast('Sign a peace treaty first!'); return; }
-    a.allies.add(bId);
-    b.allies.add(aId);
+    if (a.overlordId >= 0 || b.overlordId >= 0) {
+      showToast('Puppet states automatically follow their overlord\'s alliance');
+      return;
+    }
+    createOrJoinAllianceBloc(aId, bId);
     playGameSound('ally');
-    addNews(`Alliance signed: ${a.name} & ${b.name}`);
-    showToast(`${a.name} & ${b.name} formed an alliance`);
+    const bloc = getEffectiveAllianceForNation(aId);
+    addNews(`${a.name} & ${b.name} joined ${bloc ? bloc.name : 'an alliance'}`);
+    showToast(`${a.name} & ${b.name} united in ${bloc ? bloc.name : 'Alliance'}`);
   }
 
   function makePuppet(overlordId, subjectId) {
@@ -3964,15 +4365,39 @@
     if (!overlord || !subject || !overlord.alive || !subject.alive) return;
     if (subject.overlordId === overlordId) return;
 
+    // Prevent circular puppet loops (a puppet or sub-puppet cannot subjugate its own overlord)
+    if (isSubjugatedBy(overlordId, subjectId)) {
+      showToast(`${overlord.name} is already a subject of ${subject.name}!`);
+      return;
+    }
+
+    // Cannot subjugate an active ally without leaving the alliance first
+    if (overlord.allies.has(subjectId) && !overlord.enemies.has(subjectId)) {
+      showToast('Cannot subjugate an active ally! Leave alliance first.');
+      return;
+    }
+
     if (overlord.enemies.has(subjectId)) {
       overlord.enemies.delete(subjectId);
       subject.enemies.delete(overlordId);
       warTypes.delete(warKey(overlordId, subjectId));
     }
 
+    // Remove subject from any previous independent alliance bloc; it now inherits overlord's bloc
+    if (subject.allianceId >= 0 && alliances[subject.allianceId]) {
+      alliances[subject.allianceId].members.delete(subjectId);
+      subject.allianceId = -1;
+    }
+
+    // Reassign any existing puppets of subject to the new overlord
+    for (const subOfSub of nations) {
+      if (subOfSub.alive && subOfSub.overlordId === subjectId) {
+        subOfSub.overlordId = overlordId;
+      }
+    }
+
     subject.overlordId = overlordId;
-    overlord.allies.add(subjectId);
-    subject.allies.add(overlordId);
+    syncAllianceMembershipSets();
 
     const puppetTint = derivePuppetColor(overlord.hex, subject.id);
     setNationColor(subjectId, puppetTint, true);
@@ -3986,11 +4411,9 @@
   function liberatePuppet(subjectId) {
     const subject = nations[subjectId];
     if (!subject || subject.overlordId < 0) return;
-    const oldOverlord = nations[subject.overlordId];
-    if (oldOverlord) oldOverlord.allies.delete(subjectId);
-    subject.allies.delete(subject.overlordId);
     subject.overlordId = -1;
     if (subject.baseHex) setNationColor(subjectId, subject.baseHex, false);
+    syncAllianceMembershipSets();
     addNews(`${subject.name} regained full sovereignty`);
   }
 
@@ -4093,6 +4516,11 @@
       n.allies.delete(loserId);
       if (n.overlordId === loserId) liberatePuppet(n.id);
     }
+    if (loser.allianceId >= 0 && alliances[loser.allianceId]) {
+      alliances[loser.allianceId].members.delete(loserId);
+      loser.allianceId = -1;
+    }
+    syncAllianceMembershipSets();
 
     recalcNationStats();
     rebuildFrontlineClusters();
@@ -4430,6 +4858,7 @@
   function renderPoliticalBuffer() {
     const data = polImgData.data;
     const satData = cachedSatData || satCtx.getImageData(0, 0, GRID_W, GRID_H).data;
+    const isAllyView = mapMode === 'alliances';
 
     for (let i = 0; i < TOTAL_CELLS; i++) {
       const idx = i * 4;
@@ -4443,12 +4872,24 @@
       const pid = cellProvId[i];
       const owner = pid >= 0 ? provOwner[pid] : -1;
       if (owner >= 0 && owner < nations.length) {
-        const rgb = nations[owner].rgb;
+        const effBloc = isAllyView ? getEffectiveAllianceForNation(owner) : null;
+        const rgb = effBloc ? effBloc.rgb : nations[owner].rgb;
         let isNationBorder = false;
         if (borderMask[i]) {
           const rPid = (i + 1 < TOTAL_CELLS) ? cellProvId[i + 1] : -1;
           const dPid = (i + GRID_W < TOTAL_CELLS) ? cellProvId[i + GRID_W] : -1;
-          if ((rPid >= 0 && provOwner[rPid] !== owner) || (dPid >= 0 && provOwner[dPid] !== owner)) isNationBorder = true;
+          const rOwner = rPid >= 0 ? provOwner[rPid] : -1;
+          const dOwner = dPid >= 0 ? provOwner[dPid] : -1;
+          if (isAllyView) {
+            const rBloc = rOwner >= 0 ? getEffectiveAllianceForNation(rOwner) : null;
+            const dBloc = dOwner >= 0 ? getEffectiveAllianceForNation(dOwner) : null;
+            const curKey = effBloc ? `B_${effBloc.id}` : `N_${owner}`;
+            const rKey = rOwner >= 0 ? (rBloc ? `B_${rBloc.id}` : `N_${rOwner}`) : 'NONE';
+            const dKey = dOwner >= 0 ? (dBloc ? `B_${dBloc.id}` : `N_${dOwner}`) : 'NONE';
+            if ((rPid >= 0 && rKey !== curKey) || (dPid >= 0 && dKey !== curKey)) isNationBorder = true;
+          } else {
+            if ((rPid >= 0 && rOwner !== owner) || (dPid >= 0 && dOwner !== owner)) isNationBorder = true;
+          }
         }
 
         if (isNationBorder) {
@@ -4480,6 +4921,50 @@
     ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+
+    if (mapMode === 'alliances') {
+      const blocStats = new Map();
+      for (const n of nations) {
+        if (!n.alive || n.provCount < 4) continue;
+        const bloc = getEffectiveAllianceForNation(n.id);
+        const key = bloc ? `B_${bloc.id}` : `N_${n.id}`;
+        if (!blocStats.has(key)) {
+          blocStats.set(key, {
+            name: bloc ? bloc.name : n.name,
+            isBloc: !!bloc,
+            sumX: 0,
+            sumY: 0,
+            provs: 0
+          });
+        }
+        const st = blocStats.get(key);
+        st.sumX += n.labelX * n.provCount;
+        st.sumY += n.labelY * n.provCount;
+        st.provs += n.provCount;
+      }
+
+      for (const st of blocStats.values()) {
+        if (st.provs < 6) continue;
+        const lx = st.sumX / st.provs;
+        const ly = st.sumY / st.provs;
+        const sx = cam.x + lx * cam.scale;
+        const sy = cam.y + ly * cam.scale;
+        if (sx < -140 || sx > mainCanvas.width + 140 || sy < -70 || sy > mainCanvas.height + 70) continue;
+
+        const size = clamp(Math.sqrt(st.provs) * 0.56 * cam.scale, 8.5, 24);
+        if (size < 7.5 && cam.scale < 1.2) continue;
+
+        ctx.font = `800 ${size.toFixed(1)}px "Segoe UI", Roboto, sans-serif`;
+        ctx.lineWidth = Math.max(2.6, size * 0.22);
+        ctx.strokeStyle = 'rgba(5, 8, 14, 0.92)';
+        ctx.strokeText(st.name.toUpperCase(), sx, sy);
+        ctx.fillStyle = st.isBloc ? '#fde68a' : '#f3f4f6';
+        ctx.fillText(st.name.toUpperCase(), sx, sy);
+      }
+      ctx.restore();
+      return;
+    }
+
     for (const n of nations) {
       if (!n.alive || n.provCount < 6) continue;
       const sx = cam.x + n.labelX * cam.scale;
@@ -4582,7 +5067,7 @@
     ctx.restore();
   }
 
-  function drawDivisions() {
+  function drawDivisions(dtSec = 0.016) {
     ctx.save();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
@@ -4593,6 +5078,8 @@
     const flagW = Math.round(16 * uiScale);
     const flagH = Math.round(10 * uiScale);
 
+    const smoothFactor = 1 - Math.exp(-Math.min(0.1, dtSec) * 4.5 * Math.max(1, simSpeed * 0.65));
+
     const visibleDivs = [];
     for (let i = 0; i < divisions.length; i++) {
       const d = divisions[i];
@@ -4601,15 +5088,17 @@
 
       if (d.renderX === undefined) { d.renderX = d.x; d.renderY = d.y; }
       if (d.spawnAlpha === undefined) d.spawnAlpha = 1;
-      if (d.spawnAlpha < 1) d.spawnAlpha = Math.min(1, d.spawnAlpha + 0.08);
+      if (d.spawnAlpha < 0.15) {
+        d.renderX = d.x;
+        d.renderY = d.y;
+      }
+      if (d.spawnAlpha < 1) d.spawnAlpha = Math.min(1, d.spawnAlpha + dtSec * 2.4);
+
       const rdx = d.x - d.renderX;
       const rdy = d.y - d.renderY;
-      const rDist = Math.hypot(rdx, rdy);
-      if (rDist > 0.01) {
-        const maxStep = Math.max(0.45, Math.min(2.6 * simSpeed, rDist * 0.08));
-        const moveLen = Math.min(rDist, maxStep);
-        d.renderX += (rdx / rDist) * moveLen;
-        d.renderY += (rdy / rDist) * moveLen;
+      if (Math.abs(rdx) > 0.005 || Math.abs(rdy) > 0.005) {
+        d.renderX += rdx * smoothFactor;
+        d.renderY += rdy * smoothFactor;
       }
 
       const sx = cam.x + d.renderX * cam.scale;
@@ -4743,14 +5232,14 @@
     ctx.restore();
   }
 
-  function drawFrame() {
+  function drawFrame(dtSec = 0.016) {
     ctx.fillStyle = '#090d14';
     ctx.fillRect(0, 0, mainCanvas.width, mainCanvas.height);
 
-    if (mapMode === 'political') {
-      if (glState && glState.ownerBuf) {
+    if (mapMode === 'political' || mapMode === 'alliances') {
+      if (glMeshUploaded && glProgram) {
         if (polDirty && provCount > 0) renderPoliticalWebGL();
-        ctx.drawImage(glCanvas, cam.x, cam.y, GRID_W * cam.scale, GRID_H * cam.scale);
+        ctx.drawImage(glPolCanvas, cam.x, cam.y, GRID_W * cam.scale, GRID_H * cam.scale);
       } else {
         if (polDirty && provCount > 0) renderPoliticalBuffer();
         ctx.drawImage(polCanvas, cam.x, cam.y, GRID_W * cam.scale, GRID_H * cam.scale);
@@ -4787,7 +5276,7 @@
     if (mapMode !== 'physical') {
       drawCountryLabels();
       drawFrontlinesAndBigNumbers();
-      drawDivisions();
+      drawDivisions(dtSec);
     }
     drawCities();
   }
@@ -5099,6 +5588,18 @@
       waveEl.textContent = isRunning ? `${remWaveSec}s` : 'Paused';
     }
 
+    const effBloc = getEffectiveAllianceForNation(n.id);
+    const blocRow = document.getElementById('inspAllianceBlocRow');
+    const breakAllyBtn = document.getElementById('inspBreakAllyBtn');
+    if (effBloc) {
+      blocRow.style.display = 'block';
+      document.getElementById('inspAllianceBlocName').textContent = effBloc.name + (n.overlordId >= 0 ? ' (via Overlord)' : '');
+      breakAllyBtn.style.display = (n.allianceId >= 0 && n.overlordId < 0) ? 'inline-flex' : 'none';
+    } else {
+      blocRow.style.display = 'none';
+      breakAllyBtn.style.display = 'none';
+    }
+
     const overlordRow = document.getElementById('inspOverlordRow');
     if (n.overlordId >= 0 && nations[n.overlordId]?.alive) {
       overlordRow.style.display = 'block';
@@ -5228,6 +5729,14 @@
     };
   });
 
+  document.querySelectorAll('[data-hist-ally]').forEach(tile => {
+    tile.onclick = () => {
+      document.querySelectorAll('[data-hist-ally]').forEach(t => t.classList.remove('selected'));
+      tile.classList.add('selected');
+      historicalAlliancesEnabled = tile.getAttribute('data-hist-ally') === '1';
+    };
+  });
+
   function loginUserAccount(username, bindToDevice = true) {
     currentUser = username;
     const db = loadDataCenter();
@@ -5314,13 +5823,23 @@
   };
   document.getElementById('viewPolBtn').onclick = () => {
     mapMode = 'political';
+    polDirty = true;
     document.getElementById('viewPolBtn').classList.add('active');
+    document.getElementById('viewAllyBtn').classList.remove('active');
+    document.getElementById('viewSatBtn').classList.remove('active');
+  };
+  document.getElementById('viewAllyBtn').onclick = () => {
+    mapMode = 'alliances';
+    polDirty = true;
+    document.getElementById('viewAllyBtn').classList.add('active');
+    document.getElementById('viewPolBtn').classList.remove('active');
     document.getElementById('viewSatBtn').classList.remove('active');
   };
   document.getElementById('viewSatBtn').onclick = () => {
     mapMode = 'satellite';
     document.getElementById('viewSatBtn').classList.add('active');
     document.getElementById('viewPolBtn').classList.remove('active');
+    document.getElementById('viewAllyBtn').classList.remove('active');
   };
   document.getElementById('allAiBtn').onclick = () => {
     diplomacyAiEnabled = !diplomacyAiEnabled;
@@ -5344,6 +5863,7 @@
     const loader = document.getElementById('loadingOverlay');
     loader.style.display = 'flex';
     await initNationsFromGeoJSON(currentEra);
+    if (historicalAlliancesEnabled) applyHistoricalAlliances(currentEra);
     loader.style.display = 'none';
     showToast(`Synchronized ${currentEra} borders`);
   };
@@ -5427,6 +5947,19 @@
     updateInspector();
     showToast(`Renamed nation to ${val}`);
   };
+  document.getElementById('viewAllyBtn').onclick = () => {
+    mapMode = 'alliances';
+    polDirty = true;
+    document.getElementById('viewAllyBtn').classList.add('active');
+    document.getElementById('viewPolBtn').classList.remove('active');
+    document.getElementById('viewSatBtn').classList.remove('active');
+  };
+  document.getElementById('viewSatBtn').onclick = () => {
+    mapMode = 'satellite';
+    document.getElementById('viewSatBtn').classList.add('active');
+    document.getElementById('viewPolBtn').classList.remove('active');
+    document.getElementById('viewAllyBtn').classList.remove('active');
+  };
 
   document.getElementById('inspColorPicker').oninput = (e) => {
     if (selectedNationId < 0) return;
@@ -5497,6 +6030,11 @@
     if (selectedNationId < 0) return;
     setTool('ally');
     beginDiploTargetSelection('ally', selectedNationId);
+  };
+  document.getElementById('inspBreakAllyBtn').onclick = () => {
+    if (selectedNationId < 0) return;
+    leaveAllianceBloc(selectedNationId);
+    updateInspector();
   };
   document.getElementById('inspPuppetBtn').onclick = () => {
     if (selectedNationId < 0) return;
@@ -5625,7 +6163,10 @@
   }
   window.addEventListener('resize', handleResize);
 
-  function gameLoop() {
+  function gameLoop(nowMs = performance.now()) {
+    const dtSec = clamp((nowMs - lastRenderFrameMs) / 1000, 0.001, 0.1);
+    lastRenderFrameMs = nowMs;
+
     if (isRunning && provCount > 0) {
       simFrameAccumulator += simSpeed;
       while (simFrameAccumulator >= 2) {
@@ -5633,10 +6174,10 @@
         stepSimulation();
       }
     }
-    if (selectedNationId >= 0 && mobilizeCooldownEnd > performance.now()) {
+    if (selectedNationId >= 0 && mobilizeCooldownEnd > nowMs) {
       updateInspector();
     }
-    if (provCount > 0) drawFrame();
+    if (provCount > 0) drawFrame(dtSec);
     requestAnimationFrame(gameLoop);
   }
 
